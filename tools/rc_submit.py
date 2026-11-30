@@ -457,9 +457,11 @@ def make_backend(root, cfg):
     key = read_key(root, cfg)
     if kind != "local" and not key:
         name = b.get("api_key_file") or DEFAULT_KEY_FILES[kind]
+        env = b.get("api_key_env")
+        env_hint = f"或设环境变量 {env}" if env else ""
         raise BackendError(
-            f"缺 {kind} 密钥：把密钥写进 {name}（一行），"
-            f"或设环境变量 {b.get('api_key_env') or '（未配置）'}。"
+            f"缺 {kind} 密钥：把密钥写进 {name}（一行）"
+            f"{('，' + env_hint) if env_hint else ''}。"
             f"获取地址：{LOGIN_URLS[kind]}")
     return cls(root, cfg, key)
 
@@ -615,6 +617,27 @@ def run(args):
     except RC.ConfigError as e:
         print(f"[错误] {e}")
         return 2
+
+    # 先校验输入，再查凭证：段号写错却先报「缺密钥」，会让人以为补了密钥
+    # 就能跑，白跑一趟。inputs 是本地信息，比凭证更容易先判对错。
+    by_id = {s["id"]: s for s in cfg["segments"]}
+    roles_cfg = RC.roles_of(cfg)
+    if args.cmd not in ("status", "download"):
+        if args.all:
+            nums = [s["id"] for s in cfg["segments"] if RC.needs_generation(cfg, s["id"])]
+        else:
+            nums = args.segments
+        if not nums:
+            print("[错误] 没指定段号；用 submit 001 002 … 或 submit --all")
+            return 2
+        unknown = [n for n in nums if n not in by_id]
+        if unknown:
+            print(f"[错误] 配置里没有这些段：{', '.join(unknown)}")
+            return 2
+        if not any(RC.needs_generation(cfg, n) for n in nums):
+            print("[错误] 这些段的 role 都是空的（用原片），没有需要生成的段")
+            return 2
+
     try:
         backend = make_backend(root, cfg)
     except BackendError as e:
@@ -633,9 +656,6 @@ def run(args):
         print(f"[错误] {e}")
         return 2
 
-    roles_cfg = RC.roles_of(cfg)
-    by_id = {s["id"]: s for s in cfg["segments"]}
-
     if args.cmd in ("status", "download"):
         refresh(state, backend, cfg, out_dir, max_attempts)
         save_state(sp, state)
@@ -644,18 +664,6 @@ def run(args):
         print(f"进度：{done}/{need}")
         return 0
 
-    # submit
-    if args.all:
-        nums = [s["id"] for s in cfg["segments"] if RC.needs_generation(cfg, s["id"])]
-    else:
-        nums = args.segments
-    if not nums:
-        print("[错误] 没指定段号；用 submit 001 002 … 或 submit --all")
-        return 2
-    unknown = [n for n in nums if n not in by_id]
-    if unknown:
-        print(f"[错误] 配置里没有这些段：{', '.join(unknown)}")
-        return 2
     skip = [n for n in nums if not RC.needs_generation(cfg, n)]
     todo = [n for n in nums if RC.needs_generation(cfg, n)]
     if skip:
