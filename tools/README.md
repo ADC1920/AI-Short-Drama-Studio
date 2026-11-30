@@ -62,6 +62,13 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 | `rc_common.py` | 底座 | 配置加载、帧数补齐规则、路径解析 |
 | `replica.example.json` | 模板 | 配置全字段说明；复制成 `replica.json` 后按项目改 |
 
+配套资源：
+
+| 路径 | 内容 |
+|---|---|
+| `workflows/` | 两个实测可用的 ComfyUI 工作流（视频替换 / 图生视频）+ 本地后端配置样例 + 来源与授权说明 |
+| `workflows/replica.local.example.json` | 两份可直接复制的 `local` 后端配置 |
+
 ```bash
 python tools/rc_init.py <视频>                  # 建项目：切段 + 骨架
 # 填 replica.json 的 segments[].role（谁出镜），把参考图放进 替换用参考图/
