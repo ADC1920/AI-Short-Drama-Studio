@@ -354,14 +354,31 @@ class ZZAI:
 
 
 class LocalComfy:
-    """本地 ComfyUI：把 UI 工作流转成 API 格式后提交，默认不猜节点编号。
+    """本地 ComfyUI 后端。
 
-    节点编号必须来自 workflow_api.json（ComfyUI 导出的 API 格式），或由
-    backend.nodes 显式指定。UI 格式工作流不能直接用——这是常见坑。
+    直接吃 UI 格式工作流（含 nodes/links 的 .json），内置转换到 API 格式：
+      · Reroute / GetNode / SetNode 沿上游回溯；
+      · mode=4 旁路节点按同类型输入直通（前端行为，API 不自动做）；
+      · 按 /object_info 的节点签名过滤纯前端 widget；
+      · 去掉 filename_prefix 里的 %date:...% 令牌（只有前端会替换）。
+    这四条是 UI→API 的必备补齐，缺任一条都会表现成"模型没装好"。
+
+    节点定位优先用 backend.nodes 显式配置；未配置时按 class_type 自动推断，
+    推断不出就报错并列出候选——不猜。
     """
 
     NAME = "local"
     DEFAULT_BASE = "http://127.0.0.1:8188"
+    # 只在前端存在的节点：转换时直接跳过（它们不产生 API 节点）
+    VIRTUAL = {"Reroute", "PrimitiveNode", "Note", "MarkdownNote",
+               "Fast Groups Bypasser (rgthree)", "Label (rgthree)",
+               "GetNode", "SetNode", "孤海注释", "忽略多组孤海"}
+    # 纯控制 / 旁通节点：不产生数据，但会出现在连线上。转换时跳过，
+    # 并把 resolve 当透明层穿透到上游真实源——与老复刻包的做法一致。
+    # 少了「穿透」这一步，节点被删后下游输入会悬空，ComfyUI 报
+    # "Failed to validate prompt for output …" 且 outputs 为空。
+    PASSTHRU = {"ReservedVRAMSetter", "UniBlockSwap", "UniBlockSwapTE",
+                "easy clearCacheAll", "easy cleanGpuUsed"}
 
     def __init__(self, root, cfg, key=None):
         self.root, self.cfg = root, cfg
@@ -370,17 +387,376 @@ class LocalComfy:
         self.nodes = b.get("nodes") or {}
         self.workflow = b.get("workflow")
         if not self.workflow:
-            raise BackendError(
-                "local 需要 backend.workflow（ComfyUI 导出的 API 格式 json 路径）")
+            raise BackendError("local 需要 backend.workflow（工作流 json 路径）")
         p = Path(self.workflow)
         self.wf_path = p if p.is_absolute() else Path(root) / p
         if not self.wf_path.is_file():
             raise BackendError(f"工作流文件不存在：{self.wf_path}")
-        for need in ("prompt", "video", "frames"):
-            if need not in self.nodes:
+        self._wf = json.loads(self.wf_path.read_text(encoding="utf-8"))
+        self._oi = None
+        self._api = None
+
+    # ------------------------------------------------ 工作流格式与转换
+
+    def is_ui_format(self):
+        return isinstance(self._wf, dict) and "nodes" in self._wf
+
+    def object_info(self):
+        """拉 /object_info 缓存，用于按签名过滤前端 widget。取不到返回 None。"""
+        if self._oi is not None:
+            return self._oi or None
+        try:
+            with urllib.request.urlopen(self.base + "/object_info",
+                                        timeout=HTTP_TIMEOUT) as r:
+                self._oi = json.loads(r.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, json.JSONDecodeError):
+            self._oi = {}          # 取不到就用空表，转换退化为不过滤
+        return self._oi or None
+
+    def to_api(self):
+        """UI 格式 → API prompt。已是 API 格式时原样返回。"""
+        if self._api is not None:
+            return self._api
+        if not self.is_ui_format():
+            self._api = self._wf
+            return self._api
+        wf = self._wf
+        oi = self.object_info()
+        nodes = {n["id"]: n for n in wf["nodes"]}
+        links = {}
+        for l in wf.get("links", []):
+            if len(l) >= 6:
+                links[l[0]] = (l[1], l[2], l[3], l[4], l[5])
+        setmap = {}
+        for nid, n in nodes.items():
+            if n["type"] == "SetNode":
+                wv = n.get("widgets_values") or []
+                if wv:
+                    ins = [i for i in n.get("inputs", []) if i.get("link") is not None]
+                    if ins:
+                        setmap[wv[0]] = ins[0]["link"]
+
+        def resolve(sid, slot, typ, depth=0):
+            if depth > 40:
+                return None
+            n = nodes.get(sid)
+            if n is None:
+                return None
+            t = n["type"]
+            if t == "Reroute":
+                for i in n.get("inputs", []):
+                    if i.get("link") is not None:
+                        s, sp, _, _, t2 = links[i["link"]]
+                        return resolve(s, sp, t2, depth + 1)
+                return None
+            if t == "GetNode":
+                wv = n.get("widgets_values") or []
+                lid = setmap.get(wv[0] if wv else None)
+                if lid is None or lid not in links:
+                    return None
+                s, sp, _, _, t2 = links[lid]
+                return resolve(s, sp, t2, depth + 1)
+            if t == "SetNode":
+                return None
+            if t in self.PASSTHRU:
+                # 控制/旁通节点：不产生数据，沿它的输入穿透到上游真实源
+                for i in n.get("inputs", []):
+                    if i.get("link") is None:
+                        continue
+                    s, sp, _, _, t2 = links[i["link"]]
+                    return resolve(s, sp, typ if typ and typ != "*" else t2,
+                                   depth + 1)
+                return None
+            if n.get("mode", 0) == 4:        # bypass：同类型输入直通
+                ins = [i for i in n.get("inputs", []) if i.get("link") is not None]
+                pick = next((i for i in ins if i.get("type") == typ), None)
+                if pick is None and ins:
+                    pick = ins[0]
+                if pick is None:
+                    return None
+                s, sp, _, _, t2 = links[pick["link"]]
+                return resolve(s, sp, t2, depth + 1)
+            if n.get("mode", 0) != 0:        # muted
+                return None
+            return (sid, slot)
+
+        out = {}
+        for nid, n in nodes.items():
+            t = n["type"]
+            # PASSTHRU 与 VIRTUAL 一样不进 API：它们是控制/旁通节点，
+            # resolve 已把下游引用穿透到上游真实源
+            if (t in self.VIRTUAL or t in self.PASSTHRU
+                    or n.get("mode", 0) != 0):
+                continue
+            inputs = {}
+            for inp in n.get("inputs", []):
+                lid = inp.get("link")
+                if lid is None or lid not in links:
+                    continue
+                s, sp, _, _, typ = links[lid]
+                r = resolve(s, sp, typ)
+                if r is not None:
+                    inputs[inp["name"]] = [str(r[0]), r[1]]
+            allowed = None
+            if oi and t in oi:
+                spec = (oi[t] or {}).get("input") or {}
+                allowed = (set((spec.get("required") or {}).keys())
+                           | set((spec.get("optional") or {}).keys()))
+            named = n.get("widgets_values_named")
+            if isinstance(named, dict):
+                for k, v in named.items():
+                    if k in inputs:
+                        continue
+                    if allowed is not None:
+                        base = k.split(".")[0]
+                        if k not in allowed and base not in allowed:
+                            continue
+                    inputs[k] = self._sanitize_value(k, v)
+            elif isinstance(n.get("widgets_values"), list):
+                for i, v in enumerate(n["widgets_values"]):
+                    inputs[f"_w{i}"] = self._sanitize_value("", v)
+            out[str(nid)] = {"class_type": t, "inputs": inputs}
+        self._api = out
+        return out
+
+    @staticmethod
+    def _sanitize_value(key, v):
+        """去掉日期令牌。只有浏览器前端会替换 %date:...%，API 直提会当字面文件名，
+        Windows 上含 ':' 会写进 NTFS 备用数据流，产出 0 字节文件。"""
+        if key == "filename_prefix" and isinstance(v, str):
+            import re as _re
+            v = _re.sub(r"%date:[^%]*%", "replica", v)
+            v = v.replace(":", "-").replace("//", "/")
+        return v
+
+    # ------------------------------------------------ 节点定位
+
+    def find_node(self, api, role, seg_id=""):
+        """按 role 找节点 id。先看 backend.nodes 显式配置，再按 class_type 推断。"""
+        explicit = self.nodes.get(role)
+        if explicit:
+            if str(explicit) not in api:
                 raise BackendError(
-                    f"local 需要 backend.nodes.{need}（节点编号），"
-                    "可用 tools 里的节点探测或 UI 导出确认")
+                    f"backend.nodes.{role}={explicit} 指向的节点不存在于工作流")
+            return str(explicit)
+        # 推断规则：role → [(class_type, 该类型里承载值的输入名), …]（按优先级）
+        #
+        # 输入名因节点类型而异，不能写死一个：
+        #   PrimitiveStringMultiline / Text → value / text（真正填提示词的节点）
+        #   MiniMaxH3ReferenceToVideo → prompt（常被上游连线覆盖，改了无效）
+        #   INTConstant / PrimitiveFloat → value
+        #   VHS_LoadVideo → video
+        #
+        # 注意 265 这类「接受 prompt 输入」的节点在两类工作流里都出现过，但
+        # 它的 prompt 往往被一个独立文本节点连线覆盖；改它不生效。所以文本
+        # 源头节点排在前面。
+        guess = {
+            "prompt": [("PrimitiveStringMultiline", "value"),
+                       ("Text", "text"),
+                       ("MiniMaxH3ReferenceToVideo", "prompt")],
+            "frames": [("INTConstant", "value"),
+                       ("PrimitiveFloat", "value"),
+                       ("PrimitiveInt", "value")],
+            "video": [("VHS_LoadVideo", "video")],
+        }.get(role)
+        if guess is None:
+            raise BackendError(
+                f"backend.nodes 缺 {role}，且该角色没有自动推断规则")
+        for cls, field in guess:
+            cands = [nid for nid, n in api.items()
+                     if n["class_type"] == cls and field in n["inputs"]]
+            if len(cands) == 1:
+                return cands[0]
+            if len(cands) > 1:
+                title_hints = {
+                    "prompt": ("提示词", "prompt", "文本", "text"),
+                    "frames": ("总帧数", "帧数", "时长", "length", "frames"),
+                    "video": ("视频", "video"),
+                }.get(role, ())
+                for nid in cands:
+                    n = self._node_by_id(nid)
+                    title = (n or {}).get("title") or ""
+                    if any(h in title for h in title_hints):
+                        return nid
+                continue          # 该类型无法消歧，换下一类
+        # 视频角色在「图生视频」类工作流里本就不存在，给一条说清楚的提示，
+        # 而不是列一堆节点类型让人自己猜
+        if role == "video":
+            raise BackendError(
+                f"{seg_id} 这个工作流没有源视频输入（VHS_LoadVideo）。"
+                f"它是图生视频形态：只用参考图 + 时长驱动，不需要喂源片。"
+                f"请改用 rc_plan/rc_check 的参考图模式，或在 backend.nodes.video "
+                f"显式指定承载视频的节点")
+        all_types = sorted({n["class_type"] for n in api.values()})
+        raise BackendError(
+            f"{seg_id} 找不到可用的 {role} 节点（候选 {guess}）。"
+            f"工作流节点类型：{', '.join(all_types)[:300]}。"
+            f"请在 backend.nodes.{role} 显式指定")
+
+    def _node_by_id(self, nid):
+        if not self.is_ui_format():
+            return None
+        for n in self._wf["nodes"]:
+            if str(n["id"]) == str(nid):
+                return n
+        return None
+
+    def check_node_types(self, api):
+        """检查工作流用到的节点类型本机是否都有，缺的按 backend.node_subst 替换。
+
+        工作流是在别人机器上导出的，节点插件集合不可能与本机完全一致。
+        缺节点时 ComfyUI 只回一句 missing_node_type，不说怎么修；这里提前
+        一次说清缺哪些、能用什么替、该装哪个插件。
+
+        替换表放 backend.node_subst，例如：
+          {"ResizeShortestToNode": {"to": "ResizeImagesByShorterEdge",
+                                    "rename": {"image": "images", "size": "shorter_edge"}}}
+        也接受简写 {"缺的": "本机有的"}（输入名相同时够用）。输入名不同却
+        不配 rename，替换后会报 required_input_missing——所以这里在替换时
+        顺带按新节点签名重命名，并在仍有必填输入缺失时提前报错。
+        替换不了就抛错，不静默删节点——删掉会让工作流的连线变成悬空。
+        """
+        oi = self.object_info()
+        if not oi:
+            return api            # 拉不到签名表就不做这项检查，不假装检查过
+        raw_subst = (self.cfg.get("backend") or {}).get("node_subst") or {}
+        # 归一化：支持 {"a":"b"} 与 {"a":{"to":"b","rename":{...}}}
+        subst = {}
+        for k, v in raw_subst.items():
+            if isinstance(v, str):
+                subst[k] = {"to": v, "rename": {}}
+            elif isinstance(v, dict) and v.get("to"):
+                subst[k] = {"to": v["to"], "rename": v.get("rename") or {}}
+            else:
+                raise BackendError(
+                    f"backend.node_subst.{k} 格式不对："
+                    f"应为 \"目标类型\" 或 {{\"to\": \"目标类型\", \"rename\": {{...}}}}")
+        drop = set((self.cfg.get("backend") or {}).get("node_drop") or [])
+        used = {n["class_type"] for n in api.values()}
+        missing = sorted(t for t in used if t not in oi)
+        if not missing:
+            return api
+        unresolved = [t for t in missing if t not in subst and t not in drop]
+        if unresolved:
+            hint = {
+                "ResizeShortestToNode":
+                    "ComfyUI-essentials / GCW 系插件（本机可用 ResizeImagesByShorterEdge 替代）",
+            }
+            lines = [f"  {t}" + (f" → {hint[t]}" if t in hint else "")
+                     for t in unresolved]
+            raise BackendError(
+                "工作流需要的节点本机没有，且没有配替换或删除：\n" + "\n".join(lines)
+                + "\n修法：纯控制节点（如显存/缓存控制，无数据输出）加到 "
+                  "backend.node_drop；有数据输出的节点配 backend.node_subst "
+                  "{\"缺的类型\": \"本机有的类型\"}；或装对应插件后重跑")
+        new_api = {}
+        dropped = []
+        for nid, n in api.items():
+            t = n["class_type"]
+            if t in drop:
+                dropped.append(f"{nid}:{t}")
+                continue
+            n = dict(n)
+            if t in subst:
+                rule = subst[t]
+                n["class_type"] = rule["to"]
+                if rule["rename"]:
+                    n["inputs"] = {rule["rename"].get(k, k): v
+                                   for k, v in n["inputs"].items()}
+                # 按新节点签名补默认值/报缺：必填输入没给就说明 rename 漏了
+                spec = (oi.get(rule["to"]) or {}).get("input") or {}
+                required = list((spec.get("required") or {}).keys())
+                still_missing = [k for k in required if k not in n["inputs"]]
+                if still_missing:
+                    raise BackendError(
+                        f"节点 {nid} 替换为 {rule['to']} 后缺必填输入 "
+                        f"{still_missing}。原节点输入是 {list(n['inputs'])}，"
+                        f"请在 backend.node_subst.{t}.rename 里补输入名映射，"
+                        f"例如 {{\"原输入名\": \"新输入名\"}}")
+            new_api[nid] = n
+        # 删除节点后，指向它的输入引用会悬空——检查并清掉
+        gone = {nid for nid in api if nid not in new_api}
+        for n in new_api.values():
+            for k, v in list(n["inputs"].items()):
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) in gone:
+                    del n["inputs"][k]
+        applied = [f"{a}→{subst[a]['to']}" for a in subst if a in missing]
+        if applied:
+            print("[local] 节点替换：" + ", ".join(applied), flush=True)
+        if dropped:
+            print(f"[local] 移除控制节点 {len(dropped)} 个："
+                  + ", ".join(dropped[:6])
+                  + ("…" if len(dropped) > 6 else ""), flush=True)
+        return new_api
+
+    def fix_enum_values(self, api):
+        """修正枚举值漂移与不可用能力。
+
+        两类问题都在这里处理：
+
+        ① 文件名带多余子目录前缀。工作流在别人机器上导出时模型可能放在
+           models/loras/h3/ 下，lora_name 写成 "h3\\xxx.safetensors"；本机
+           同一文件在 loras/ 根下，ComfyUI 判 value_not_in_list 直接拒绝。
+           用文件名的最后一段去候选里找唯一匹配。
+
+        ② 工作流用了本机不可用的加速档。例如 ImageResizeKJv2 的
+           upscale_method 写成 nvidia_rtx_vsr，而本机没装 nvvfx 库。
+           这类按 backend.enum_fallback 显式降级，例如：
+             {"nvidia_rtx_vsr": "lanczos"}
+           没有配降级的保持原样，让 ComfyUI 报错——不擅自替换算法。
+        """
+        oi = self.object_info()
+        if not oi:
+            return api
+        fallback = (self.cfg.get("backend") or {}).get("enum_fallback") or {}
+        fixed, downgraded = [], []
+        for nid, n in api.items():
+            spec = (oi.get(n["class_type"]) or {}).get("input") or {}
+            fields = {}
+            for sec in ("required", "optional"):
+                for name, meta in (spec.get(sec) or {}).items():
+                    if (isinstance(meta, list) and meta
+                            and isinstance(meta[0], list) and meta[0]
+                            and all(isinstance(x, str) for x in meta[0])):
+                        fields[name] = meta[0]
+            for name, cands in fields.items():
+                v = n["inputs"].get(name)
+                if not isinstance(v, str):
+                    continue
+                # ② 显式降级优先于「值是否合法」：
+                # 有些能力档在签名里列着，但运行时依赖本机没装的库（例如
+                # ImageResizeKJv2 的 nvidia_rtx_vsr 需要 nvvfx）。只查候选
+                # 列表会把这种情况放过，等 ComfyUI 跑到一半才 ImportError。
+                # 所以只要在 enum_fallback 里显式声明，无论值是否合法都替换。
+                if v in fallback:
+                    target = fallback[v]
+                    if target in cands:
+                        n["inputs"][name] = target
+                        downgraded.append(f"{nid}.{name}: {v} → {target}")
+                        continue
+                    raise BackendError(
+                        f"backend.enum_fallback 把 {v} 映射到 {target}，"
+                        f"但 {n['class_type']}.{name} 的可选值里没有它：{cands}")
+                if v in cands:
+                    continue
+                # ① 前缀漂移
+                base = v.replace("\\", "/").split("/")[-1]
+                hits = [c for c in cands
+                        if c.replace("\\", "/").split("/")[-1] == base]
+                if len(hits) == 1:
+                    n["inputs"][name] = hits[0]
+                    fixed.append(f"{nid}.{name}: {v} → {hits[0]}")
+        if fixed:
+            print(f"[local] 修正枚举值 {len(fixed)} 处："
+                  + "; ".join(fixed[:5])
+                  + ("…" if len(fixed) > 5 else ""), flush=True)
+        if downgraded:
+            print(f"[local] 能力降级 {len(downgraded)} 处："
+                  + "; ".join(downgraded[:5])
+                  + ("…" if len(downgraded) > 5 else ""), flush=True)
+        return api
+
+    # ------------------------------------------------ 后端接口
 
     def upload(self, path, state):
         """ComfyUI 走 /upload/image，返回服务端文件名。"""
@@ -392,7 +768,8 @@ class LocalComfy:
             f'filename="{Path(path).name}"\r\n'.encode(),
             b"Content-Type: application/octet-stream\r\n\r\n", data,
             f"\r\n--{boundary}--\r\n".encode()])
-        req = urllib.request.Request(self.base + "/upload/image", data=body, method="POST")
+        req = urllib.request.Request(self.base + "/upload/image", data=body,
+                                     method="POST")
         req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
@@ -402,28 +779,76 @@ class LocalComfy:
         name = res.get("name")
         if not name:
             raise BackendError(f"ComfyUI 上传未返回 name：{res}")
-        return name
+        sub = res.get("subfolder") or ""
+        return f"{sub}/{name}" if sub else name
 
     def submit(self, seg, roles, prompt, video, refs, state):
-        wf = json.loads(self.wf_path.read_text(encoding="utf-8"))
-        n = self.nodes
-        wf[n["prompt"]]["inputs"]["text"] = prompt
-        wf[n["video"]]["inputs"]["video"] = self.upload(video, state)
-        wf[n["frames"]]["inputs"]["value"] = seg["padded_frames"]
-        ref_keys = self.nodes.get("refs") or []
-        if len(ref_keys) < len(refs):
-            raise BackendError(
-                f"{seg['id']} 需要 {len(refs)} 张参考图，"
-                f"backend.nodes.refs 只配了 {len(ref_keys)} 个")
+        api = dict(self.to_api())          # 浅拷贝：每次提交改的是自己这层
+        api = self.check_node_types(api)   # 缺节点先替/先报，别等 ComfyUI 回 400
+        api = self.fix_enum_values(api)    # 模型文件名前缀漂移
+        # 提示词与帧数的输入名因节点类型而异，按节点实际签名取，不写死
+        n_prompt = self.find_node(api, "prompt", seg["id"])
+        pfield = self._value_field(api[n_prompt])
+        api[n_prompt]["inputs"][pfield] = prompt
+        n_frames = self.find_node(api, "frames", seg["id"])
+        ffield = self._value_field(api[n_frames])
+        # 帧数节点的单位可能是帧（INTConstant）也可能是秒（PrimitiveFloat），
+        # 由 backend.frames_unit 显式声明，默认按帧。填错单位会让时长差 fps 倍。
+        unit = (self.cfg.get("backend") or {}).get("frames_unit") or "frames"
+        if unit == "seconds":
+            fps = float(self.cfg.get("fps") or 24)
+            api[n_frames]["inputs"][ffield] = round(seg["padded_frames"] / fps, 3)
+        else:
+            api[n_frames]["inputs"][ffield] = seg["padded_frames"]
+        # 源视频是可选的：图生视频类工作流（如「文武双全」）没有 VHS_LoadVideo，
+        # 只用参考图 + 帧数驱动。没有 video 节点时跳过上传，不报错。
+        try:
+            n_video = self.find_node(api, "video", seg["id"])
+        except BackendError:
+            n_video = None
+        if n_video is not None:
+            vfield = "video" if "video" in api[n_video]["inputs"] else \
+                self._value_field(api[n_video])
+            api[n_video]["inputs"][vfield] = self.upload(video, state)
+        elif not (self.cfg.get("backend") or {}).get("allow_no_video"):
+            print(f"[local] {seg['id']} 工作流无视频输入，按图生视频处理"
+                  f"（如非本意，在 backend.nodes.video 指定节点）", flush=True)
+
+        ref_nodes = self.nodes.get("refs") or []
+        if ref_nodes:
+            if len(ref_nodes) < len(refs):
+                raise BackendError(
+                    f"{seg['id']} 需要 {len(refs)} 张参考图，"
+                    f"backend.nodes.refs 只配了 {len(ref_nodes)} 个")
+        else:
+            loads = sorted((nid for nid, n in api.items()
+                            if n["class_type"] == "LoadImage"), key=lambda x: int(x))
+            if len(loads) < len(refs):
+                raise BackendError(
+                    f"{seg['id']} 需要 {len(refs)} 张参考图，"
+                    f"工作流里只有 {len(loads)} 个 LoadImage")
+            ref_nodes = loads[:len(refs)]
         for i, p in enumerate(refs):
-            wf[ref_keys[i]]["inputs"]["image"] = self.upload(p, state)
+            api[str(ref_nodes[i])]["inputs"]["image"] = self.upload(p, state)
+
         res = _request("POST", self.base + "/prompt", None,
-                       data={"prompt": wf, "client_id": uuid.uuid4().hex})
+                       data={"prompt": api, "client_id": uuid.uuid4().hex})
         pid = res.get("prompt_id")
         if not pid:
-            raise BackendError(f"{seg['id']} 提交失败：{res}")
+            raise BackendError(
+                f"{seg['id']} 提交失败：{json.dumps(res, ensure_ascii=False)[:600]}")
         return {"prompt_id": pid, "status": "queued",
                 "frames": seg["padded_frames"]}
+
+    @staticmethod
+    def _value_field(node):
+        """取该节点承载主值的输入名。不同节点叫法不同，按优先级找。"""
+        for f in ("value", "text", "prompt", "string", "video", "image"):
+            if f in node["inputs"]:
+                return f
+        raise BackendError(
+            f"节点 {node['class_type']} 找不到可写入的输入名，"
+            f"现有输入：{list(node['inputs'])}")
 
     def query(self, task, state):
         res = _request("GET", f"{self.base}/history/{task['prompt_id']}", None)
@@ -432,14 +857,16 @@ class LocalComfy:
             return "running", [], None
         status = (rec.get("status") or {})
         if status.get("status_str") == "error":
-            return "FAILED", [], "ComfyUI 报错"
+            msgs = [m for m in (status.get("messages") or []) if m]
+            return "FAILED", [], f"ComfyUI 执行报错：{str(msgs)[:400]}"
         urls = []
         for out in (rec.get("outputs") or {}).values():
-            for v in (out.get("gifs") or out.get("videos") or []):
-                fn = v.get("filename")
-                if fn:
-                    urls.append(f"{self.base}/view?filename={fn}"
-                                f"&subfolder={v.get('subfolder', '')}&type=output")
+            for key in ("gifs", "videos", "images"):
+                for v in (out.get(key) or []):
+                    fn = v.get("filename")
+                    if fn and (fn.endswith(".mp4") or fn.endswith(".webm")):
+                        urls.append(f"{self.base}/view?filename={fn}"
+                                    f"&subfolder={v.get('subfolder', '')}&type=output")
         return ("SUCCESS" if urls else "running"), urls, None
 
 
@@ -588,9 +1015,14 @@ def refresh(state, backend, cfg, out_dir, max_attempts):
 
 def submit_one(state, backend, cfg, seg, roles, root, max_attempts):
     seg_id = seg["id"]
+    # 源视频只在「视频替换」形态里必需；图生视频工作流（如文武双全）不需要。
+    # 是否必需由后端能力决定：local 后端稍后会自己判断有没有 video 节点。
     video = RC.seg_source_path(root, cfg, seg)
-    if video is None or not video.is_file():
-        raise BackendError(f"{seg_id} 找不到源片")
+    if (video is None or not video.is_file()):
+        needs_video = backend.NAME != "local"
+        if needs_video:
+            raise BackendError(f"{seg_id} 找不到源片")
+        video = None
     prompt_p = RC.prompt_path(root, seg_id)
     if not prompt_p.is_file():
         raise BackendError(f"{seg_id} 缺提示词；先跑 rc_plan.py")
@@ -787,7 +1219,124 @@ def selftest():
             assert "api_key.txt" in str(e), f"应提示密钥文件名：{e}"
         else:
             raise AssertionError("缺密钥应抛 BackendError")
-        print("selftest PASS（状态机四路径 / 调度解析 / 归档 / 未知后端 / 缺密钥提示）")
+        # 用例 6：UI→API 转换（本地后端核心）。造一个最小 UI 工作流：
+        #   Reroute 穿透 / mode=4 旁路 / 日期令牌清理 / 节点未安装报错
+        def make_local(wf, backend_extra=None):
+            wfp = root / "wf.json"
+            wfp.write_text(json.dumps(wf, ensure_ascii=False), encoding="utf-8")
+            bcfg = {"kind": "local", "workflow": str(wfp),
+                    "node_subst": {"Missing": {"to": "INTConstant",
+                                               "rename": {"size": "value"}}}}
+            bcfg.update(backend_extra or {})
+            lb = LocalComfy(root, {"backend": bcfg})
+            # 假 object_info：只声明本机存在的类型
+            lb._oi = {
+                "PrimitiveStringMultiline": {"input": {"required": {"value": ["STRING", {}]}}},
+                "INTConstant": {"input": {"required": {"value": ["INT", {}]}}},
+                "VHS_VideoCombine": {"input": {"required": {
+                    "filename_prefix": ["STRING", {}]}}},
+                "ResizeSource": {"input": {"required": {
+                    "images": ["IMAGE", {}], "shorter_edge": ["INT", {}]}}},
+            }
+            return lb
+
+        ui = {
+            "nodes": [
+                {"id": 1, "type": "PrimitiveStringMultiline", "mode": 0,
+                 "widgets_values": ["hello"],
+                 "widgets_values_named": {"value": "hello"}},
+                {"id": 2, "type": "INTConstant", "mode": 0,
+                 "widgets_values_named": {"value": 39}},
+                {"id": 3, "type": "Reroute", "mode": 0,
+                 "inputs": [{"name": "in", "link": 1, "type": "STRING"}]},
+                {"id": 4, "type": "VHS_VideoCombine", "mode": 0,
+                 "inputs": [{"name": "text", "link": 2, "type": "STRING"}],
+                 "widgets_values_named": {
+                     "filename_prefix": "%date:yyyyMMdd%/%date:hhmmss%_x"}},
+                {"id": 5, "type": "ReservedVRAMSetter", "mode": 0,
+                 "inputs": [{"name": "value", "link": 1, "type": "STRING"}]},
+                {"id": 6, "type": "SomeBypassed", "mode": 4,
+                 "inputs": [{"name": "a", "link": 1, "type": "STRING"}]},
+            ],
+            "links": [[1, 1, 0, 3, 0, "STRING"],
+                      [2, 3, 0, 4, 0, "STRING"]],
+        }
+        lb = make_local(ui)
+        api = lb.to_api()
+        # Reroute（3）与 PASSTHRU（5）、bypass（6）都不该出现在 API 里
+        for gone in ("3", "5", "6"):
+            assert gone not in api, f"{gone} 节点应被跳过：{list(api)}"
+        # 4 的 text 输入应穿透 Reroute 直连到 1
+        assert api["4"]["inputs"]["text"] == ["1", 0], api["4"]["inputs"]
+        # 日期令牌必须清掉（否则 Windows 上写出 0 字节文件）
+        pref = api["4"]["inputs"]["filename_prefix"]
+        assert "%date" not in pref and ":" not in pref, f"日期令牌未清：{pref}"
+
+        # 用例 7：缺节点且未配替换 → 报错并点名缺哪个
+        lb2 = make_local(ui)
+        lb2._oi = {k: v for k, v in lb2._oi.items() if k != "INTConstant"}
+        try:
+            lb2.check_node_types(lb2.to_api())
+        except BackendError as e:
+            assert "INTConstant" in str(e), f"应点名缺失类型：{e}"
+        else:
+            raise AssertionError("缺节点未配替换应抛 BackendError")
+
+        # 用例 8：节点替换必须同时做输入名重命名，否则 ComfyUI 报
+        # required_input_missing（实测 ResizeShortestToNode→ResizeImagesByShorterEdge）
+        ui2 = {"nodes": [
+            {"id": 1, "type": "Missing", "mode": 0,
+             "inputs": [{"name": "images", "link": 1, "type": "IMAGE"}],
+             "widgets_values_named": {"size": 1280}},
+            {"id": 2, "type": "VHS_VideoCombine", "mode": 0,
+             "inputs": [{"name": "text", "link": 2, "type": "STRING"}],
+             "widgets_values_named": {"filename_prefix": "x"}},
+            {"id": 3, "type": "PrimitiveStringMultiline", "mode": 0,
+             "widgets_values_named": {"value": "p"}},
+        ], "links": [[2, 3, 0, 2, 0, "STRING"]]}
+        lb3 = make_local(ui2)
+        api3 = lb3.check_node_types(lb3.to_api())
+        node1 = next(v for k, v in api3.items() if v["class_type"] == "INTConstant")
+        assert "value" in node1["inputs"], node1
+        assert node1["inputs"]["value"] == 1280, node1["inputs"]
+        assert "size" not in node1["inputs"], "旧输入名应被重命名掉"
+
+        # 用例 9：枚举值前缀漂移修正（h3\x.safetensors → x.safetensors）
+        lb4 = make_local(ui)
+        lb4._oi = {"LoraLoaderModelOnly": {"input": {"required": {
+            "lora_name": [["a.safetensors", "b.safetensors"], {}]}}}}
+        api4 = {"310": {"class_type": "LoraLoaderModelOnly",
+                        "inputs": {"lora_name": "h3\\b.safetensors"}}}
+        api4 = lb4.fix_enum_values(api4)
+        assert api4["310"]["inputs"]["lora_name"] == "b.safetensors", api4["310"]
+        # 找不到唯一匹配时不动，交回 ComfyUI 报错（不猜）
+        api5 = {"310": {"class_type": "LoraLoaderModelOnly",
+                        "inputs": {"lora_name": "h3\\zzz.safetensors"}}}
+        api5 = lb4.fix_enum_values(api5)
+        assert api5["310"]["inputs"]["lora_name"] == "h3\\zzz.safetensors", \
+            "无匹配时不应乱改"
+
+        # 用例 10：enum_fallback 必须优先于「值在候选列表里」。
+        # 实测 ImageResizeKJv2 的 nvidia_rtx_vsr 在签名里列着，但运行时
+        # 依赖本机没装的 nvvfx，只查候选列表会漏掉 → 跑到一半 ImportError。
+        lb6 = make_local(ui)
+        lb6.cfg["backend"]["enum_fallback"] = {"nvidia_rtx_vsr": "lanczos"}
+        lb6._oi = {"ImageResizeKJv2": {"input": {"required": {
+            "upscale_method": [["nearest-exact", "lanczos", "nvidia_rtx_vsr"], {}]}}}}
+        api6 = {"213": {"class_type": "ImageResizeKJv2",
+                        "inputs": {"upscale_method": "nvidia_rtx_vsr"}}}
+        api6 = lb6.fix_enum_values(api6)
+        assert api6["213"]["inputs"]["upscale_method"] == "lanczos", api6["213"]
+        # 未配降级的合法值不应被动
+        lb6.cfg["backend"]["enum_fallback"] = {}
+        api7 = {"213": {"class_type": "ImageResizeKJv2",
+                        "inputs": {"upscale_method": "bilinear"}}}
+        api7 = lb6.fix_enum_values(api7)
+        assert api7["213"]["inputs"]["upscale_method"] == "bilinear", \
+            "未配降级时合法值不该被改"
+
+        print("selftest PASS（状态机四路径 / 调度解析 / 归档 / 未知后端 / 缺密钥提示 / "
+              "UI→API 转换+穿透+令牌清理 / 缺节点报错 / 替换重命名 / 枚举值纠错）")
         return 0
     finally:
         import shutil

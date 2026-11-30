@@ -64,7 +64,15 @@
 
     "workflow": "",
     "nodes": {},
-    "_local说明": "仅 local：workflow 指 ComfyUI 导出的 API 格式 json；nodes 写 {prompt, video, frames, refs:[…]} 的节点编号。UI 格式工作流不能直接用。",
+    "_local说明": "仅 local：workflow 指工作流 json 路径（UI 格式或 API 格式都认，UI 会自动转换）。nodes 留空即按 class_type 自动推断节点编号；推断不出或需覆盖时再显式写 {prompt, frames, video, refs:[…]}。",
+    "node_subst": {},
+    "_node_subst说明": "仅 local：本机缺节点时的替换表。简写 {\"缺的类型\":\"本机类型\"}；输入名不同要带 rename：{\"缺的类型\":{\"to\":\"本机类型\",\"rename\":{\"旧输入名\":\"新输入名\"}}}。不给 rename 会报 required_input_missing。",
+    "node_drop": [],
+    "_node_drop说明": "仅 local：可从工作流移除的纯控制节点类型（无数据输出，如显存/缓存控制）。有数据输出的节点必须用 node_subst 替换，不能删。",
+    "frames_unit": "frames",
+    "_frames_unit说明": "仅 local：帧数节点接受的单位。frames（INTConstant 类，填帧数）或 seconds（PrimitiveFloat 类，填秒数，按 fps 换算）。填错会让生成时长差 fps 倍。图生视频类工作流（如文武双全）用 seconds。",
+    "enum_fallback": {},
+    "_enum_fallback说明": "仅 local：本机不可用的能力档降级表，如 {\"nvidia_rtx_vsr\":\"lanczos\"}。有些值在节点签名里列着但运行时要额外库（nvvfx），只在真跑时才失败，所以需要显式降级。",
 
     "concurrency": 3,
     "_concurrency说明": "同时提交几段。0 = 不限（chenyu / zzai 本身不限）。",

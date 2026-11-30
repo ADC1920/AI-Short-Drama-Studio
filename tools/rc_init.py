@@ -145,7 +145,7 @@ def build_segments(shots, fps, max_frames, min_frames=RC.FRAME_BASE):
     return final, notes
 
 
-def cut_segments(src, segments, src_dir, dry_run, fps=None):
+def cut_segments(src, segments, src_dir, dry_run, fps=None, keep_audio=True):
     """按段表切出源片。命名 `NNN <frames>.mp4`，与老复刻包一致。
 
     必须用帧号裁剪（trim=start_frame/end_frame），不能用秒：
@@ -154,6 +154,10 @@ def cut_segments(src, segments, src_dir, dry_run, fps=None):
     组装阶段撞上「实际帧数少于原始帧数」而整条停下。
 
     段表里的 start/end 只用于人读与报告；真正的边界是 start_frame/end_frame。
+
+    音轨默认保留：H3 是音视频模型，工作流的 VHS_LoadVideo 会读源片音轨；
+    丢成纯视频会让它在读音频时报 "Output file does not contain any stream"
+    并卡住整条链。确实要无音轨的场合用 keep_audio=False。
     """
     written = []
     for s in segments:
@@ -164,8 +168,15 @@ def cut_segments(src, segments, src_dir, dry_run, fps=None):
         sf, ef = int(s["sf"]), int(s["sf"]) + int(s["frames"])
         vf = f"trim=start_frame={sf}:end_frame={ef},setpts=PTS-STARTPTS"
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
-               "-vf", vf, "-an", "-c:v", "libx264", "-crf", "12",
+               "-vf", vf, "-c:v", "libx264", "-crf", "12",
                "-pix_fmt", "yuv420p"]
+        if keep_audio:
+            # 音轨按同样的时间窗裁；setpts 让音频从 0 起
+            cmd += ["-af", f"atrim=start={s['start']:.3f}:end={s['end']:.3f},"
+                           f"asetpts=PTS-STARTPTS",
+                    "-c:a", "aac", "-b:a", "160k"]
+        else:
+            cmd += ["-an"]
         if fps:
             # 传原始分数串（'30/1' / '30000/1001'），不要传浮点：
             # 29.97 被写成 29.97 会变成 2997/100，与源时间基不一致
