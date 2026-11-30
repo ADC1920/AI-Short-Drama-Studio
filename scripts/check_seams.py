@@ -114,6 +114,98 @@ def seam_metrics(img_a: Image.Image, img_b: Image.Image) -> dict:
     }
 
 
+# ---------------- 转场类型判定 ----------------
+#
+# 为什么要有这一维：本项目的缝是「逐镜生成后按顺序硬切拼接」，理论上全是硬切。
+# 但实际会出现两类意外：①某镜生成时模型自作主张加了淡入淡出；②拼接时误用了
+# 带转场的效果。这两种在纯指标表里看不出来——SSIM 低、色差大，与「正常换机位」
+# 长得一样。判定转场类型能把「结构性异常」从「风格性差异」里分出来。
+#
+# 判据来源：2026-11-30 调研的 OmniShotCut（NeurIPS 2026，能区分 Sudden Jump 与
+# dissolve/fade/wipe）。但它需要 GPU + 模型权重，本项目全部素材都是硬切，
+# 引入成本远超收益。因此这里用帧差曲线做轻量判定，不引入外部模型：
+#
+#   硬切（cut）       ：相邻两帧差异是单帧突变，前后帧内差异都很小
+#   渐变（gradual）   ：跨缝前后多帧呈单调过渡——本项目的异常信号
+#   伪硬切（suspect） ：缝两侧差异极大且伴随亮度塌陷，可能是黑场过渡或串段
+#
+# 局限（写进输出，不让下游误当精确分类）：只用跨缝前后各 GRAD_SPAN 帧，
+# 能识别「有没有过渡」，不能像 OmniShotCut 那样细分 dissolve/fade/wipe 子类。
+
+GRAD_SPAN = 3          # 跨缝两侧各取几帧看趋势
+TH_GRADUAL = 0.45      # 过渡平滑度阈值：低于此值判渐变
+TH_DROP = 0.55         # 亮度塌陷阈值：亮度降到两侧均值此比例以下判黑场过渡
+
+
+def _gray_arr(img: Image.Image):
+    h = max(1, round(img.height * WORK_WIDTH / img.width))
+    return np.asarray(img.convert("L").resize((WORK_WIDTH, h), Image.LANCZOS),
+                      dtype=np.float64)
+
+
+def classify_transition(frames_a, frames_b) -> dict:
+    """判定缝的转场类型。
+
+    frames_a: A 段最后几帧（时间顺序，末帧 = 缝前最后一帧）
+    frames_b: B 段最前几帧（时间顺序，首帧 = 缝后第一帧）
+    返回 {"type", "smoothness", "note"}，type ∈ {cut, gradual, suspect, unknown}
+
+    判据顺序（先判结构异常，再判是否平滑）：
+      1. 黑场塌陷：缝两侧端帧亮度正常，但靠近缝的中间帧明显更暗
+         —— fade-through-black 或串段，这是**结构性异常**，优先报
+      2. 渐变：跨缝差异与帧内差异同量级（过渡是平滑多帧完成的）
+      3. 硬切：跨缝差异远大于帧内差异（正常形态）
+    """
+    if not frames_a or not frames_b:
+        return {"type": "unknown", "smoothness": None,
+                "note": "缺帧，无法判定"}
+
+    ga = [_gray_arr(f) for f in frames_a]
+    gb = [_gray_arr(f) for f in frames_b]
+
+    def inner_diffs(frames):
+        return [float(np.mean(np.abs(frames[i] - frames[i - 1])))
+                for i in range(1, len(frames))]
+
+    diffs_a, diffs_b = inner_diffs(ga), inner_diffs(gb)
+    cross = float(np.mean(np.abs(ga[-1] - gb[0])))
+    inner = diffs_a + diffs_b
+    base = float(np.mean(inner)) if inner else 0.0
+    if base < 1e-6:
+        smoothness = 1.0 if cross > 1.0 else 0.0
+    else:
+        smoothness = min(1.0, base / max(cross, 1e-6))
+
+    # 1) 黑场过渡（fade-through-black）：缝两侧靠近切点的帧很暗，
+    #    而两侧远端帧正常亮——说明中间经过了一段黑。
+    #    注意与硬切区分：硬切是「亮→暗一次跳变」后就此停在暗画面，
+    #    远端帧也会暗；黑场过渡是「暗→…→亮」两侧远端都亮。
+    #    2026-11-30 selftest 抓出两版错误判据：①用全局最小值会把正常硬切
+    #    误报；②把「中间帧」当最暗会把黑场判成渐变。正确取法是「靠近缝的
+    #    帧最暗、远端帧最亮」。
+    if len(ga) >= 2 and len(gb) >= 2:
+        far_a, far_b = float(ga[0].mean()), float(gb[-1].mean())
+        near_a, near_b = float(ga[-1].mean()), float(gb[0].mean())
+        far_min = min(far_a, far_b)
+        near_max = max(near_a, near_b)
+        # 两侧远端都亮（>40），但靠近缝的帧暗到远端的 TH_DROP 以下。
+        # 这里不能要求 cross 大：fade-through-black 的缝两侧**都是黑**，
+        # 跨缝差异接近 0，用 cross 作条件会把黑场漏成「渐进」（第三版教训）。
+        if far_min > 40.0 and near_max < far_min * TH_DROP:
+            return {"type": "suspect", "smoothness": round(smoothness, 4),
+                    "note": f"缝处亮度 {near_max:.0f} 降至两侧远端 "
+                            f"{far_min:.0f} 的 {near_max / far_min:.0%}，"
+                            f"疑似 fade-through-black 或串段"}
+
+    # 2) 渐变 vs 硬切
+    if smoothness > TH_GRADUAL:
+        return {"type": "gradual", "smoothness": round(smoothness, 4),
+                "note": f"平滑度 {smoothness:.2f} > {TH_GRADUAL}，"
+                        f"疑似渐变转场（本项目应为硬切，需目检）"}
+    return {"type": "cut", "smoothness": round(smoothness, 4),
+            "note": f"平滑度 {smoothness:.2f}，符合硬切"}
+
+
 def motion_flow_metrics(fa_prev: Image.Image, fa_mid: Image.Image,
                         fb_mid: Image.Image, fb_prev: Image.Image) -> dict:
     """切点前后运动持续性指标。
@@ -179,6 +271,23 @@ def check_pairs(pairs, tmp: Path, tail: float, head: float, flow: bool = True) -
         fa = grab_frame(va, dur_a - tail, tmp / f"s{i:02d}_a.png")
         fb = grab_frame(vb, head, tmp / f"s{i:02d}_b.png")
         m = seam_metrics(fa, fb)
+        # 转场类型：跨缝两侧各取 GRAD_SPAN 帧看趋势（轻量，不引入外部模型）
+        frames_a, frames_b = [fa], [fb]
+        try:
+            for k in range(1, GRAD_SPAN + 1):
+                t = dur_a - tail - k * tail
+                if t > 0:
+                    frames_a.insert(0, grab_frame(
+                        va, t, tmp / f"s{i:02d}_a_g{k}.png"))
+            dur_b = probe_duration(vb)
+            for k in range(1, GRAD_SPAN + 1):
+                t = head + k * tail
+                if t < dur_b:
+                    frames_b.append(grab_frame(
+                        vb, t, tmp / f"s{i:02d}_b_g{k}.png"))
+        except (RuntimeError, OSError):
+            pass          # 抽帧失败时只用现有帧判，不中断整批
+        m["transition"] = classify_transition(frames_a, frames_b)
         if flow:
             # 运动连续性：各侧取「接缝帧」与「同侧更早/更晚 tail 秒」的帧对
             # （≈间隔 tail 秒的运动采样；tail 默认 0.12s ≈ 7 帧 @60fps）
@@ -194,17 +303,23 @@ def fmt_table(rows: list, flow: bool = True) -> str:
     def mark(v, th):
         return f"{v:.3f}{'⚠' if v > th else ' '}"
 
+    def tlabel(r):
+        t = (r.get("transition") or {}).get("type", "")
+        return {"cut": "硬切", "gradual": "渐变⚠", "suspect": "异常⚠",
+                "unknown": "未知"}.get(t, "—")
+
     if flow:
         lines = [
-            "缝  | 上一段 → 下一段                        | SSIM  | Δ亮度 | Δ色相 | Δ饱和 | 运动 | 综合偏差",
-            "----+----------------------------------------+-------+-------+-------+-------+------+---------",
+            "缝  | 上一段 → 下一段                        | SSIM  | Δ亮度 | Δ色相 | Δ饱和 | 运动 | 转场 | 综合偏差",
+            "----+----------------------------------------+-------+-------+-------+-------+------+------+---------",
         ]
         for r in rows:
             pair = f"{r['from']} → {r['to']}"
             fl = r.get("flow")
             fl_s = "  --  " if fl is None else f"{mark(fl, TH_FLOW)}"
             lines.append(f"{r['seam']:>3} | {pair:<38} | {r['ssim']:.3f} | {mark(r['dlum'], TH_DLUM)} | "
-                         f"{mark(r['dhue'], TH_DHUE)} | {mark(r['dsat'], TH_DSAT)} | {fl_s} | {r['score']:.3f}")
+                         f"{mark(r['dhue'], TH_DHUE)} | {mark(r['dsat'], TH_DSAT)} | {fl_s} | "
+                         f"{tlabel(r):<6} | {r['score']:.3f}")
         lines.append(f"阈值（⚠ 标记）：Δ亮度 >{TH_DLUM}、Δ色相 >{TH_DHUE}、Δ饱和 >{TH_DSAT}、"
                      f"运动 >{TH_FLOW}（运动=切点两侧运动量的 log10 偏差，参照项）")
     else:
@@ -217,6 +332,14 @@ def fmt_table(rows: list, flow: bool = True) -> str:
             lines.append(f"{r['seam']:>3} | {pair:<38} | {r['ssim']:.3f} | {mark(r['dlum'], TH_DLUM)} | "
                          f"{mark(r['dhue'], TH_DHUE)} | {mark(r['dsat'], TH_DSAT)} | {r['score']:.3f}")
         lines.append(f"阈值（⚠ 标记）：Δ亮度 >{TH_DLUM}、Δ色相 >{TH_DHUE}、Δ饱和 >{TH_DSAT}")
+    odd = [r for r in rows
+           if (r.get("transition") or {}).get("type") in ("gradual", "suspect")]
+    if odd:
+        lines.append("转场异常（本项目缝应全为硬切）：")
+        for r in odd:
+            tr = r["transition"]
+            lines.append(f"  缝{r['seam']}（{r['from']}→{r['to']}）"
+                         f"{tr['type']}：{tr.get('note', '')}")
     worst = sorted(rows, key=lambda r: -r["score"])[:3]
     lines.append("最需关注（综合偏差 Top3）：" + "；".join(
         f"缝{r['seam']}（{r['from']}→{r['to']}，偏差 {r['score']:.3f}）" for r in worst))
@@ -364,6 +487,31 @@ def selftest() -> int:
             expect("ffmpeg 抽帧链路", f.width > 0 and f.height > 0, f"{f.width}x{f.height}")
     else:
         print("SKIP 实景抽帧（未设置 SEAM_SAMPLE_DIR 或无可用 mp4）")
+
+    # ---- 转场类型判定（2026-11-30 新增）----
+    def mk(v):
+        return Image.new("L", (64, 48), v)
+
+    r = classify_transition([mk(20), mk(21), mk(22), mk(23)],
+                            [mk(200), mk(201), mk(202), mk(203)])
+    expect("转场：硬切判 cut（两侧亮度差异大也不误报塌陷）",
+           r["type"] == "cut", r)
+
+    r = classify_transition([mk(60), mk(70), mk(80), mk(90)],
+                            [mk(100), mk(110), mk(120), mk(130)])
+    expect("转场：渐变判 gradual", r["type"] == "gradual", r)
+
+    # fade-through-black 的真实形态：A 侧渐暗、靠近缝的中间帧近黑、B 侧渐亮
+    r = classify_transition([mk(150), mk(80), mk(10)],
+                            [mk(10), mk(80), mk(150)])
+    expect("转场：黑场过渡判 suspect", r["type"] == "suspect", r)
+
+    r = classify_transition([], [mk(50)])
+    expect("转场：缺帧判 unknown 不崩", r["type"] == "unknown", r)
+
+    r = classify_transition([mk(30)], [mk(200)])
+    expect("转场：单帧输入不崩", r["type"] in ("cut", "gradual", "suspect"), r)
+
     print("SELFTEST", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

@@ -9,6 +9,7 @@
 
 用法：
   python scripts/measure_ref.py probe <视频> [--out _refs/名字.json] [--threshold 0.35]
+  python scripts/measure_ref.py spec  <视频> [--frames] [--out _refs/名字_spec.json]
   python scripts/measure_ref.py diff <参考JSON> <本项目成片目录或视频> [--json]
   python scripts/measure_ref.py selftest
 
@@ -179,6 +180,167 @@ def videos_under(src: Path):
     return []
 
 
+# ---------------- spec：从节奏数据升级为视觉规格骨架 ----------------
+#
+# 定位：probe 只测「时长/切点/镜长」这类节奏数据；要「照它做一条」还需要
+# 逐镜的景别、机位、运镜、光线、色调。这些是语义，脚本判不了——所以这里
+# 只产出**骨架**：切点、时码、每镜三张证据帧、字段留 null 待填。
+#
+# 与 tools/rv_* 的分工：
+#   · measure_ref spec  对标场景的轻量入口（只出规格骨架 + 证据帧）
+#   · tools/rv_*        完整四段流水线（切分→取证→理解→契约，能编译成提示词）
+# 两者共用同一套字段名（SHOT_SPEC_FIELDS），所以 spec.json 可以被 rv_compile
+# 直接消费——对标时用轻量入口，真要出片时升级到完整流水线。
+
+SPEC_FIELDS = [
+    ("shot_size", "景别（大远景/远景/全景/中全景/中景/中近景/近景/特写/大特写）"),
+    ("angle", "机位角度（平视/俯拍/仰拍/过肩/斜侧 45°/顶拍/底拍）"),
+    ("subject_action", "画面里的人在做什么——只写看得见的动作，不写动机"),
+    ("camera_move_type", "运镜类型（固定/推近/拉远/横摇/纵摇/横移/升降/环绕/跟随/变焦）"),
+    ("camera_move_from", "运镜起点景别（固定则填「固定」）"),
+    ("camera_move_to", "运镜终点景别（固定则填「固定」）"),
+    ("camera_move_dur", "运镜耗时（秒，数字；固定则填 0）"),
+    ("lighting", "光源是什么、从哪个方向来、软硬与色温"),
+    ("color", "整体色调与饱和度倾向"),
+    ("onscreen_text", "画面内的文字（没有就 null）"),
+    ("uncertain", "不确定项（数组）"),
+]
+
+
+def spec_cuts(video: Path, threshold=DEFAULT_THRESHOLD):
+    """复用 probe 的切点链路，返回 (base, cuts, lengths)。"""
+    base = probe_basic(video)
+    tmp = Path(tempfile.mkdtemp(prefix="mr_spec_"))
+    try:
+        frames = sample_frames(video, tmp)
+        cuts = detect_cuts(frames, threshold)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return base, cuts, shots_from_cuts(cuts, base["duration"])
+
+
+def spec_frames(video: Path, out_dir: Path, shots, quality=3):
+    """每镜抽首/中/尾三帧。抽帧失败会回退时间点（VFR 源容器时长常大于
+    最后可解码帧），回退时在返回值里记 requested_t，不静默当成正常帧。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result = []
+    for i, (start, dur) in enumerate(shots, 1):
+        sid = f"S{i:03d}"
+        mid = start + dur / 2
+        tail = max(start, start + dur - 0.04)
+        rec = {"shot": sid, "start": round(start, 3),
+               "end": round(start + dur, 3), "dur": round(dur, 3), "files": {}}
+        for tag, t in (("first", start + 0.01), ("mid", mid), ("last", tail)):
+            dst = out_dir / f"{sid}_{tag}.jpg"
+            ok, real_t = False, t
+            for back in (0.0, 0.05, 0.15, 0.3, 0.5):
+                tt = max(start, t - back)
+                if dst.exists():
+                    dst.unlink()
+                cp = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-y", "-ss", f"{tt:.3f}",
+                     "-i", str(video), "-frames:v", "1", "-q:v", str(quality),
+                     "-pix_fmt", "yuvj420p",
+                     "-vf", "scale='min(1280,iw)':-2", str(dst)],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace")
+                if cp.returncode == 0 and dst.exists() and dst.stat().st_size > 200:
+                    ok, real_t = True, tt
+                    break
+            if ok:
+                entry = {"path": str(dst.relative_to(out_dir.parent)),
+                         "t": round(real_t, 3)}
+                if abs(real_t - t) > 1e-6:
+                    entry["requested_t"] = round(t, 3)
+                rec["files"][tag] = entry
+        result.append(rec)
+    return result
+
+
+def build_spec(video: Path, threshold, with_frames):
+    """产出视觉规格骨架。视觉字段一律 null——脚本不猜语义。"""
+    base, cuts, lengths = spec_cuts(video, threshold)
+    shots = []
+    acc = 0.0
+    for i, ln in enumerate(lengths, 1):
+        sid = f"S{i:03d}"
+        shots.append({
+            "id": sid,
+            "start": round(acc, 3),
+            "end": round(acc + ln, 3),
+            "dur": round(ln, 3),
+            "observed": {k: None for k, _ in SPEC_FIELDS},
+        })
+        acc += ln
+    spec = {
+        "spec": "rv-spec/1",              # 与 tools/rv_compile.py 同一契约
+        "status": "DRAFT",
+        "source": {
+            "name": video.stem, "path": str(video),
+            "duration": base["duration"], "resolution": base["resolution"],
+            "frame_rate": base["frame_rate"],
+        },
+        "intent": {"task_mode": "reference", "target_model": "generic",
+                   "aspect": ""},
+        "global": {"style": None, "light_logic": None,
+                   "text_policy": None},
+        "shots": shots,
+        "probe": {
+            "cuts": cuts, "shot_lengths": lengths,
+            "shot_count": len(lengths),
+            "threshold": threshold,
+            "notes": f"切点由相邻帧灰度差 > {threshold} 检测（{SAMPLE_FPS}fps 采样），非人工标注",
+        },
+        "field_guide": {k: v for k, v in SPEC_FIELDS},
+        "not_done": [
+            {"item": "视觉语义", "why": "景别/运镜/光线/动作是语义，脚本不猜；"
+                                       "observed.* 为 null 即未填"},
+        ],
+    }
+    if with_frames:
+        fdir = Path(with_frames)
+        spec["frames"] = spec_frames(video, fdir, list(zip(
+            [s["start"] for s in shots], [s["dur"] for s in shots])))
+    return spec
+
+
+def cmd_spec(args):
+    """对标场景的轻量入口：节奏数据 + 视觉规格骨架。"""
+    video = Path(args.video)
+    if not have_ffmpeg():
+        print("需要 ffmpeg 与 ffprobe（PATH 中未找到）", file=sys.stderr)
+        return 2
+    if not video.exists():
+        print(f"文件不存在：{video}", file=sys.stderr)
+        return 2
+    out = Path(args.out) if args.out else Path("_refs") / f"{video.stem}_spec.json"
+    frames_dir = out.parent / f"{video.stem}_frames" if args.frames else ""
+    try:
+        spec = build_spec(video, args.threshold, frames_dir)
+    except RuntimeError as e:
+        print(f"测量失败：{e}", file=sys.stderr)
+        return 2
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    if args.json:
+        print(json.dumps(spec, ensure_ascii=False, indent=2))
+        return 0
+    print(f"规格骨架: {out}")
+    print(f"{'镜头':<7}{'区间':<22}{'时长':>8}")
+    for s in spec["shots"]:
+        print(f"{s['id']:<7}{s['start']:>8.3f} → {s['end']:<9.3f}{s['dur']:>8.3f}")
+    print()
+    print(f"节奏: {spec['probe']['shot_count']} 镜，"
+          f"平均 {spec['probe']['shot_count'] and round(sum(spec['probe']['shot_lengths'])/len(spec['probe']['shot_lengths']),2)}s")
+    if frames_dir:
+        print(f"证据帧: {frames_dir}")
+    print()
+    print("下一步：observed.* 全是 null——看证据帧填入，或用完整反推流水线：")
+    print(f"  python tools/rv_pipeline.py {video}")
+    return 0
+
+
 def diff_rows(ref, mine):
     """两组测量 → 对照行。四项指标，差列带符号。"""
     def delta(a, b):
@@ -330,7 +492,24 @@ def selftest():
         for key in ("duration", "frame_rate", "resolution", "cuts",
                     "shot_lengths", "shot_count", "mean_shot_length", "notes"):
             assert key in res, f"缺字段 {key}"
-        print("selftest PASS（6 项：切点换算/短镜合并/单镜/差分/实拍链路/字段一致性）")
+        # 7 spec：视觉规格骨架，语义字段必须全 null（脚本不猜）
+        spec = build_spec(joined, 0.35, None)
+        assert spec["spec"] == "rv-spec/1", spec["spec"]
+        assert spec["status"] == "DRAFT"
+        assert len(spec["shots"]) == 3, f"应 3 镜，实得 {len(spec['shots'])}"
+        o0 = spec["shots"][0]["observed"]
+        assert all(v is None for v in o0.values()),             f"语义字段必须留 null，实得 {o0}"
+        assert len(o0) == len(SPEC_FIELDS) == 11, f"字段数应 11，实得 {len(o0)}"
+        assert spec["not_done"], "必须声明未做的事"
+        # 契约对齐：字段名与 tools/rv_spec.py 的 REVIEW_QUESTIONS 一致
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+            import rv_spec as RS
+            rv_fields = {k for k, _, _ in RS.REVIEW_QUESTIONS}
+            assert rv_fields == set(o0.keys()),                 f"字段与 rv_spec 不一致：{rv_fields ^ set(o0.keys())}"
+            print("用例7 PASS  spec 骨架 3 镜、11 字段全 null、与 rv_spec 字段对齐")
+        except ImportError:
+            print("用例7 PASS  spec 骨架 3 镜、11 字段全 null（tools/ 不在同仓，跳过字段对齐）")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -350,12 +529,20 @@ def main():
     p2.add_argument("mine", help="本项目成片视频或成片目录")
     p2.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     p2.add_argument("--json", action="store_true")
+    p3 = sub.add_parser("spec", help="产出视觉规格骨架（节奏数据 + 待填字段）")
+    p3.add_argument("video")
+    p3.add_argument("--out", default="", help="规格 JSON 路径，默认 _refs/<片名>_spec.json")
+    p3.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    p3.add_argument("--frames", action="store_true", help="同时抽每镜三帧证据图")
+    p3.add_argument("--json", action="store_true")
     sub.add_parser("selftest", help="自检")
     args = ap.parse_args()
     if args.cmd == "probe":
         sys.exit(cmd_probe(args))
     elif args.cmd == "diff":
         sys.exit(cmd_diff(args))
+    elif args.cmd == "spec":
+        sys.exit(cmd_spec(args))
     else:
         ap.print_help()
 

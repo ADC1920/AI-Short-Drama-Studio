@@ -132,6 +132,7 @@ metadata:
 | 「这 14 镜出片大概要多少积分」 | `scripts/estimate_cost.py` |
 | 「这一版剧本该按什么标准审」 | `references/review-rubric.md` + `scripts/review_check.py` |
 | 「这部长篇小说怎么切成 24 集」 | `scripts/novel_index.py candidates`（只给章节区间） |
+| 「这批片子我看过了，帮我记录验收」 | `scripts/review_ledger.py mark`（视觉验收账本） |
 
 ## 01 概念锚定
 
@@ -418,6 +419,7 @@ metadata:
 | `scripts/impact_graph.py` | 改稿影响面依赖图：从分镜 @引用与 S-* 引用建「素材→镜→段」索引，`query` 直接答要重出哪些段并推出成片需重剪；`_impact.json` 是派生文件可随时重建 |
 | `scripts/estimate_cost.py` | 成本前置估算：读分镜 JSON 数镜 × 内置单价表（`jimeng-seedance-2.5.md` 实测）+ 重试余量，未知档位报错不猜；selftest 断言脚本常量与文档不漂移 |
 | `scripts/measure_ref.py` | 对标测量器：`probe` 用 ffmpeg 场景检测测时长/切点/镜长，`diff` 把参考片与自家成片同一把尺对照；拿不到原片时明确报无法测量 |
+| `scripts/review_ledger.py` | **视觉验收账本**：每镜登记一次审阅（看了哪个文件、结论、问题），未审阅或判定 fail 未复检的镜不予通过；`status` 看进度、`gate` 做定稿门禁。解决「未实际查看却声称验收通过」的问题——文件存在、JSON 过机检、拼接 exit 0 都不能替代真看过 |
 | `scripts/review_check.py` | 审查记录格式机检：结论四档自洽、每条有证据、`PROVISIONAL` 必须写明缺什么证据；只查记录是否空壳，不判内容对错 |
 | `scripts/novel_index.py` | 原著结构索引：编码识别、章节切分、情节点带 quote+offset 可回查、分集章节区间建议；用创作词黑名单锁住与 onlyshot-drama 的职责边界 |
 | `scripts/check_skill.py` | 技能自身体检（其余脚本查项目产物，本脚本查技能本体）：front-matter 白名单、name/description 规范、reference 孤儿与死链、脚本索引覆盖、长文 TOC；`--json` 机读 |
