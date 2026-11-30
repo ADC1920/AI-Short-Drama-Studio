@@ -1,7 +1,7 @@
 {
   "_说明": "本地 ComfyUI 后端的实测配置样例。复制到项目根的 replica.json 后按需改 title / segments / 角色。两份配置分别对应 tools/workflows/ 下的两个工作流。",
 
-  "_样例一_视频替换": "用 h3-video-replace.json：给源片 + 参考图，换人但保留原动作。",
+  "_样例一_视频替换": "用 h3-generic-video-replica.json：给源片 + 参考图，换人但保留原动作。",
   "示例_视频替换": {
     "schema": "replica/1",
     "title": "我的复刻项目",
@@ -22,7 +22,7 @@
     "backend": {
       "kind": "local",
       "endpoint": "http://127.0.0.1:8188",
-      "workflow": "tools/workflows/h3-video-replace.json",
+      "workflow": "tools/workflows/h3-generic-video-replica.json",
       "nodes": {},
       "node_subst": {
         "ResizeShortestToNode": {

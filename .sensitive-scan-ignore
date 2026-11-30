@@ -7,4 +7,4 @@
 # 这两个文件是第三方工作流原样入仓，坐标值不是我们产生的，也不含任何真实号码；
 # 全文件扫描确认无 pii.id-card / pii.bank-card / cred.assignment 命中。
 tools/workflows/h3-text-to-video.json pii.phone
-tools/workflows/h3-video-replace.json pii.phone
+tools/workflows/h3-generic-video-replica.json pii.phone

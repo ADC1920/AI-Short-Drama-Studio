@@ -6,10 +6,10 @@
 
 ## 两个工作流
 
-| 文件 | 形态 | 输入 | 输出 | 实测耗时 |
-|---|---|---|---|---|
-| `h3-video-replace.json` | 视频替换 | 源视频 + 参考图（1–2 张）+ 提示词 + 帧数 | 换人后的同动作视频 | 39 帧约 2 分钟 |
-| `h3-text-to-video.json` | 图生视频 | 参考图（3 张）+ 提示词 + 时长（秒） | 新生成的视频（含音轨） | 277 帧约 8 分钟 |
+| 文件 | 名称 | 形态 | 输入 | 输出 | 实测耗时 |
+|---|---|---|---|---|---|
+| `h3-generic-video-replica.json` | 通用视频复刻工作流 H3 | 视频替换 | 源视频 + 参考图（1–2 张）+ 提示词 + 帧数 | 换人后的同动作视频 | 39 帧约 2 分钟 |
+| `h3-text-to-video.json` | 图生视频工作流 H3 | 图生视频 | 参考图（3 张）+ 提示词 + 时长（秒） | 新生成的视频（含音轨） | 277 帧约 8 分钟 |
 
 两者都基于 MiniMax H3 双阶段采样（低分辨率 → SelfLift 1.7× 拉升 → 高分辨率），产出带 AAC 音轨。
 
@@ -17,12 +17,12 @@
 
 见 `replica.local.example.json`。实测过的关键项：
 
-### 视频替换（h3-video-replace）
+### 通用视频复刻（h3-generic-video-replica）
 
 ```json
 "backend": {
   "kind": "local",
-  "workflow": "tools/workflows/h3-video-replace.json",
+  "workflow": "tools/workflows/h3-generic-video-replica.json",
   "nodes": {},
   "node_subst": {
     "ResizeShortestToNode": {
@@ -81,6 +81,24 @@ python tools/rc_submit.py <项目> status   # 会先报缺节点/缺密钥
 - 作者授权：允许学习、改造、分发，**必须保留署名与来源**；实质性改造要注明原作者、来源和改动。
 - 本项目所做的改动：仅重命名文件、把它接入 `rc_submit.py` 的本地后端并记录适配参数（`node_subst` / `enum_fallback` / `frames_unit`）。工作流内部的采样、调度与结构未改。
 
-**入仓清理**：`h3-video-replace.json` 原有 4 处 `fullpath` 字段记录着作者本机的绝对路径（形如 `<盘符>:\<作者目录>\ComfyUI\output\...`），已删除。这只是 UI 上次预览的缓存，不影响执行——删除后复核仍是 152 节点、转 API 后 49 节点、三件角色节点齐全、无悬空引用。
+**入仓脱敏**（用户要求「不得包含任何敏感信息」）。保留与移除的界线按作者授权划：
+
+| 项 | 处置 | 理由 |
+|---|---|---|
+| 作者署名 `By:wuwukasi`、B 站主页链接、输出文件名里的 `by_wuwukasi` | **保留** | 作者授权明确要求保留署名与来源，删除即违反授权 |
+| RunningHub 个人主页链接（含用户 ID `2071631652…` 与 `inviteCode=rh-v1565`） | 改为站点首页 `https://www.runninghub.cn` | 邀请码属个人推广标识 |
+| 示例素材名（`mecha_dragon_lightning.png`、`1.【孤独摇滚】喜多跳舞…`、`裁剪 (1).png`、`Image (21).png`） | 改为 `reference.png` / `source.mp4` 等通用占位名 | 文件名含第三方作品与作者名 |
+| `fullpath` 字段（作者本机绝对路径 `<盘符>:\<作者目录>\...`） | 删除 | 本机路径泄露 |
+| 工作流标题 `替换挂机用H3工作流` | 改为 `通用视频复刻工作流 H3` | 原名为该单片定制时的叫法 |
+| 节点坐标长浮点数、噪波随机种子 | **保留** | 是运行必需参数，不是个人标识（扫描器会把小数位误判为手机号／ID） |
+
+`h3-text-to-video.json` 另有 2 处 `fullpath`（`/data/ComfyUI/personal/<会话ID>/output/...`，含会话标识），同样已删。
+
+脱敏后复核（两份都跑过静态体检）：
+
+| 文件 | 节点 | 转 API 后 | 缺节点 | 悬空引用 |
+|---|---|---|---|---|
+| `h3-generic-video-replica.json` | 152 | 49 | 无 | 无 |
+| `h3-text-to-video.json` | 101 | 27 | 无 | 无 |
 
 如需在自己的成片中二次发布，请按作者要求标注来源。
