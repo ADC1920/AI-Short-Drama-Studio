@@ -1,0 +1,103 @@
+{
+  "_说明": "复刻项目配置模板。复制为 replica.json 后按项目改。多数字段由 rc_init.py 自动生成，手填的主要是 backend 与 segments[].role。",
+  "schema": "replica/1",
+  "title": "项目标题（会用作默认输出文件名）",
+
+  "source": {
+    "path": "原视频绝对路径（rc_init 自动填）",
+    "sha256": "源片哈希（用来确认重组时用的还是同一版源）",
+    "duration": 0.0,
+    "width": 0,
+    "height": 0,
+    "fps": 24.0
+  },
+
+  "fps": 24,
+  "_fps说明": "成片目标帧率。生成段帧率与此不同时，rc_assemble 会用 setpts 重计时（不增删帧）。",
+
+  "audio_offset": 0.0,
+  "_audio_offset说明": "原片音轨裁掉的开头秒数。原片开头有不进成片的片头时填正数。",
+
+  "audio_source": "补齐生成用/原片音轨.m4a",
+  "_audio_source说明": "成片音轨来源。留空则成片无声。",
+
+  "segments": [
+    {
+      "id": "001",
+      "frames": 36,
+      "_frames说明": "该段在成片里保留的原始帧数。生成片多出来的补帧尾巴会裁掉。",
+      "padded_frames": 39,
+      "_padded_frames说明": "提交给生成模型的总帧数，必须落在 22+17n 档位上。由 rc_init --reindex 重算，不要手改。",
+      "role": "甲",
+      "_role说明": "出镜角色，逗号分隔。留空 = 该段直接用原片不生成。角色名必须与 替换用参考图/ 下的文件名一致（不含扩展名）。",
+      "source": "补齐生成用/001 36.mp4",
+      "split": false,
+      "_split说明": "true = 这一段是长镜头均分出来的，边界不是画面切点。",
+      "from_shot": "S001",
+      "start": 0.0,
+      "end": 1.5
+    }
+  ],
+
+  "backend": {
+    "kind": "runninghub",
+    "_kind说明": "runninghub | chenyu | zzai | local",
+
+    "mode": "ai",
+    "_mode说明": "仅 runninghub：ai 或 cn 站点",
+    "instance": "plus",
+    "megapixels": "2",
+    "apps": {
+      "single": "RunningHub 单人应用 ID",
+      "dual": "RunningHub 双人应用 ID（双人段用；不填则双人段报错）"
+    },
+
+    "workflows": {
+      "_说明": "仅 chenyu：按人数配工作流。{ \"1\": {\"id\":\"wf_…\",\"revision\":\"wfr_…\"}, \"2\": {…} }"
+    },
+    "ratio": "16:9 (Widescreen)",
+    "_ratio说明": "chenyu / zzai 的视频比例口径",
+
+    "model": "minimax-h3-comfyui-charswap",
+    "resolution": "768p",
+    "_model说明": "仅 zzai",
+
+    "workflow": "",
+    "nodes": {},
+    "_local说明": "仅 local：workflow 指 ComfyUI 导出的 API 格式 json；nodes 写 {prompt, video, frames, refs:[…]} 的节点编号。UI 格式工作流不能直接用。",
+
+    "concurrency": 3,
+    "_concurrency说明": "同时提交几段。0 = 不限（chenyu / zzai 本身不限）。",
+    "max_attempts": 3,
+    "_max_attempts说明": "同一段连续失败几次后放弃。",
+
+    "api_key_file": "",
+    "_api_key_file说明": "密钥文件名，默认按 kind 取（api_key.txt / api_key_chenyu.txt / api_key_zzai.txt）。密钥只从文件或环境变量读，绝不写进本文件。",
+    "api_key_env": "",
+    "endpoint": "",
+
+    "roles": {
+      "甲": {
+        "label": "甲参考图（一句话描述）",
+        "required": ["必须出现在 Subject 定义里的外观特征词"],
+        "forbidden": ["不该出现的其他身份特征词"]
+      }
+    },
+    "_roles说明": "rc_check 用它核对提示词是否写出了当前参考图的身份特征。不配则该项只报 WARN 不阻断——不假装查过。",
+
+    "single_picture": [],
+    "_single_picture说明": "声明「只给一张参考图」的段号。这些段是多人出镜但只用一张图，其余角色靠文字描述；rc_check 的 Picture 绑定规则据此放宽。必须显式列出，不能靠猜。"
+  },
+
+  "output": {
+    "filename": "{title}_final.mp4",
+    "crf": 10,
+    "metadata": {
+      "title": "成片标题",
+      "artist": "作者",
+      "comment": "",
+      "copyright": ""
+    },
+    "_metadata说明": "写进成片文件内部 metadata，不显示在画面上。二次创作请保留原作者署名与来源。"
+  }
+}

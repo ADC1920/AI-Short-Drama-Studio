@@ -6,7 +6,7 @@
 |---|---|---|
 | 来源 | 技能本体，随 SKILL.md 发布 | 真实生产线上沉淀的工具 |
 | 定位 | 通用能力，覆盖十段路由 | 具体工艺线的机检与生成 |
-| 形态 | 33 个脚本，`--json` + 退出码契约 | 20 个脚本，`--selftest` + 干跑默认 |
+| 形态 | 34 个脚本，`--json` + 退出码契约 | 26 个脚本，`--selftest` + 干跑默认 |
 | 集成 | `studio.py check` 串联 | 独立调用，不依赖技能本体 |
 
 ## 命名规则（重要）
@@ -22,7 +22,7 @@
 
 其余同名脚本同理：`biz_manifest.py` 记生成清单（含场景 state），`scripts/manifest.py` 是技能侧清单；`biz_lint_prompt.py` 带走秀线专属的步态锁与运镜三参数检查，`scripts/lint_prompt.py` 是通用词层检查。
 
-## 两个工具族
+## 三个工具族
 
 ### 一、视频反推（`rv_*`，6 个，2026-11-30 新增）
 
@@ -48,7 +48,39 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 
 依赖：`ffmpeg`/`ffprobe`；`pip install scenedetect` 启用默认切点引擎（未装时可用 `--engine ffmpeg`）。
 
-### 二、工艺线工具（`biz_*` + `fit_table_columns`，14 个）
+### 二、视频复刻（`rc_*`，7 个 · 2026-11-30 新增）
+
+把一条视频按段**重新生成**（换人/换风格）再拼回成片。与 `rv_*` 的区别：反推的终点是文本，复刻的终点是视频；但两者共用同一套切分与 ffprobe 底座。
+
+| 脚本 | 段 | 做什么 |
+|---|---|---|
+| `rc_init.py` | 01 建项目 | 任意视频自动切段、算 H3 帧数档位、建目录骨架、写 `replica.json` |
+| `rc_plan.py` | 02 出任务单 | 按段抽首/中/尾三帧、写六段提示词骨架、分批交 agent 填写 |
+| `rc_check.py` | 03 机检 | 六段结构/占位残留/角色绑定/禁用串/外貌特征，`errors 0` 才放行 |
+| `rc_submit.py` | 04 提交 | 四后端统一调度：RunningHub / 晨羽 / ZZAI / 本地 ComfyUI |
+| `rc_assemble.py` | 05 组装 | 裁补帧尾巴 → 统一尺寸 → 拼接 → 重计时 → 换原音轨 → 出对比片 |
+| `rc_common.py` | 底座 | 配置加载、帧数补齐规则、路径解析 |
+| `replica.example.json` | 模板 | 配置全字段说明；复制成 `replica.json` 后按项目改 |
+
+```bash
+python tools/rc_init.py <视频>                  # 建项目：切段 + 骨架
+# 填 replica.json 的 segments[].role（谁出镜），把参考图放进 替换用参考图/
+python tools/rc_plan.py <项目>                  # 出任务单与提示词骨架
+# agent 看证据帧填 提示词/NNN.txt
+python tools/rc_check.py <项目>                 # 必须 errors 0
+python tools/rc_submit.py <项目> submit --all   # 生成
+python tools/rc_assemble.py <项目> --apply      # 组装成片（默认 dry-run）
+```
+
+**三条硬约束**（写进代码，不是建议）：
+
+1. **帧数档位**：提交给生成模型的帧数必须落在 `22+17n`（22/39/56/…/362）。源码每段保留原始帧数，多出的补帧尾巴在组装时裁掉。超出 362 帧的长镜头在 `rc_init` 阶段按 `--max-frames` 均分，均分段标 `split=true`——报告里会写明哪些边界不是画面切点。
+2. **缺段即停**：组装时不跳过、不拿别的段凑；某段帧数少于原始帧数直接报错（不补帧）。
+3. **密钥不进配置**：只从 `api_key*.txt` 或环境变量读，`replica.json` 里只写文件名。
+
+依赖：`ffmpeg`/`ffprobe`。`rc_init` 的自动切段复用 `rv_split`，`pip install scenedetect` 效果更好（未装时自动退到整片一段并留痕）。
+
+### 三、工艺线工具（`biz_*` + `fit_table_columns`，14 个）
 
 | 脚本 | 用途 |
 |---|---|
@@ -80,7 +112,7 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 for f in tools/*.py; do python "$f" --selftest; done
 ```
 
-2026-11-30 实测：20 个工具中 19 个 PASS。`biz_check_script.py --selftest` 依赖特定分镜脚本样本，在无样本环境下报「未找到分镜脚本」属已知行为，非缺陷。
+2026-11-30 实测：26 个工具中 25 个 PASS。`biz_check_script.py --selftest` 依赖特定分镜脚本样本，在无样本环境下报「未找到分镜脚本」属已知行为，非缺陷。新增的 6 个 `rc_*` 全部通过；`replica.example.json` 是配置模板不是脚本，不参与自检。
 
 ## 与技能本体的关系
 
