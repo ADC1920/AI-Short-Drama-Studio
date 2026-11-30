@@ -2,9 +2,18 @@
 
 [![selftest](https://github.com/ADC1920/AI-Short-Drama-Studio/actions/workflows/selftest.yml/badge.svg)](https://github.com/ADC1920/AI-Short-Drama-Studio/actions/workflows/selftest.yml)
 
-把一句话想法、一段梗概、一个完整剧本，或一部长篇小说，做成可以直接出片的 AI 视频。
+**从零生产**与**逆向拆解**，两条链路一套工具。
 
-整套流程按 Agent Skill 组织，骨架是**十段弹性路由**：一个项目一个目录，每段有明确的最小输入、唯一产物与门禁，**可以从任意一段进入**，不必补齐无关前序；上游改动只把下游标为过期，不自动重写。成本、影响面、验收全部有机检落点，不靠人记。默认出片平台是即梦 Seedance。
+- **正着做**：一句话想法、一段梗概、一个完整剧本，或一部长篇小说 → 分镜 → 出片。按 Agent Skill 组织，骨架是**十段弹性路由**，可以从任意一段进入。
+- **反着拆**：给你一条别人的视频 → 逐镜规格 → 可复制的生成提示词。四段流水线（切分 / 取证 / 理解 / 契约），确定性归脚本，感知归 agent。
+
+两条链路在同一个仓库里互补：看到一条想学的片子，用反推拆出规格；有了规格，用十段路由把它做成自己的片。
+
+默认出片平台是即梦 Seedance。
+
+---
+
+# 第一部分 · 正着做（技能）
 
 ## 解决什么问题
 
@@ -159,22 +168,115 @@ git clone https://github.com/ADC1920/AI-Short-Drama-Studio.git "$env:USERPROFILE
 
 写提示词之前建议先过一遍 `SKILL.md` 的「铁律与核心公式」。生成或拼接出问题时，先查「排障速查」表。
 
+---
+
+# 第二部分 · 反着拆（工具）
+
+## 为什么有这一套
+
+生成端的工艺已经足够细，但**看到一条好片子想学它**时，手上只有「感觉」没有规格。人工拉片能看出用了什么景别、怎么运镜，但写不成可复制的提示词，也没法量化。
+
+`tools/rv_*` 解决这件事：把一条已有视频拆成逐镜规格，再编译成能直接粘进即梦的提示词。
+
+## 四段流水线
+
+```
+01 切分 ──→ 02 取证 ──→ 03 理解 ──→ 04 契约
+切点/时码    帧/接触表    景别/运镜    分镜表
+           音轨/字幕    光线/动作    提示词包
+```
+
+| 段 | 脚本 | 做什么 | 产物 |
+|---|---|---|---|
+| 01 | `rv_split.py` | 双引擎切点检测 | `shots.json`、`shots/` |
+| 02 | `rv_evidence.py` | 每镜三帧、接触表、音轨、字幕、黑场静音 | `frames/`、`contact_sheet.png`、`evidence.json` |
+| 03 | `rv_spec.py` | 生成看图任务单与 spec 骨架 | `review/review_plan.md`、`spec.json` |
+| 04 | `rv_compile.py` | 校验并编译 | `storyboard.md`、`prompts/`、`reproducibility.json` |
+| — | `rv_pipeline.py` | 串联四段，默认停在 03 | — |
+
+### 01 切分：双引擎
+
+| 引擎 | 依赖 | 硬切 | dissolve | fade-to-black |
+|---|---|---|---|---|
+| `scenedetect`（默认） | `pip install scenedetect` | ✓ | ✓ 中点 | ✓ 起点 + 中点配对 |
+| `ffmpeg` | 无 | ✓ | 按峰宽估计 | 估计值 |
+
+默认引擎合并三个检测器：**Content + Adaptive** 给硬切与 dissolve 中点，**Threshold** 专给 fade-to-black 起点。实测同一条 fade-to-black 素材，Threshold 报 2.56s、Content 报 3.04s，相距 0.48s——**单用任一个都会偏**。
+
+指定 `--engine scenedetect` 但未安装时 exit 1 并明示缺什么，不静默换引擎。
+
+### 02 取证：只产出能被核对的东西
+
+每镜首/中/尾三帧、全片接触表、16kHz 单声道原轨、内嵌与外挂字幕、黑场与静音区间——每件都带 sha256。
+
+`evidence.json` 里有 **`not_done` 字段**，列出本流程明确没做的事（人声分离、说话人分离、语音转写、运镜判定，均需外部模型）。这一字段防止下游把「没做」当成「做了且没问题」。
+
+### 03 理解：agent 当 VLM
+
+脚本不调任何视觉模型。它只做三件机器能做的事：按批切镜、列证据帧、生成 spec 骨架（语义字段留 `null`）。然后由会看图的 agent 填。
+
+**分工铁律**：确定性归脚本（切点/时码/像素/哈希），感知归 agent（景别/运镜/光线/动作）。脚本从不猜语义——留空 04 段会拦，猜错会一路流到成片。
+
+任务单里写死五条硬规则，其中最重要的两条：
+
+- **单帧看不出运镜**。只能靠首/中/尾三帧对比推断，三帧差异不明显时必须填「固定」并在 `uncertain` 里说明。
+- **只写看见的**。焦段、灯位、画外动作、台词——单帧里看不出来的，一律进 `uncertain`，不要编一个像样的答案。
+
+### 04 契约：校验不过不编译
+
+13 条机检规则，`--check` 与 `--apply` 分离，**有 ERROR 时拒绝编译**——半成品不流到下游。
+
+关键几条：
+
+| 规则 | 级别 | 判据 |
+|---|---|---|
+| 运镜三参数 | ERROR | 运镜非「固定」时，起点景别/终点景别/耗时缺一不可 |
+| 空词 | ERROR | 命中 `biz_lint_prompt` 的词库（「电影感」「高级感」这类） |
+| 走秀步态锁 | WARN | 走秀镜缺「脚跟先落地、左右脚严格交替」时自动补 |
+| 全局画风 | ERROR | 为空则拦；短于 8 字报「疑似只有名字没有层描述」 |
+| 禁止声称原提示词 | ERROR | 出现「原提示词」等措辞即拦 |
+
+**负向词按目标模型能力给**：Seedance 无独立负向输入 → 折进正向可见描述，`negative` 置 `null` 并写明原因；generic 有独立负向则正常给。
+
+### 用法
+
+```bash
+# 一次跑到 03 停，拿到看图任务单
+python tools/rv_pipeline.py <视频>
+
+# agent 看证据帧填 spec.json（observed.* 的 null 换成答案）
+
+# 校验 → 编译
+python tools/rv_compile.py <产物目录> --check
+python tools/rv_compile.py <产物目录> --apply
+```
+
+产物默认落 `<视频目录>/_反推/<片名>/`。
+
+依赖：`ffmpeg`/`ffprobe`；`pip install scenedetect` 启用默认切点引擎。
+
+完整规范见 [`docs/视频反推流程-01到04.md`](docs/视频反推流程-01到04.md)。
+
+---
+
+# 第三部分 · 仓库
+
 ## 目录结构
 
 ```
 .
 ├── SKILL.md                 主入口：十段路由、铁律、平台约束、排障、索引（触发示例 72 类）
 ├── references/              28 篇工艺文档，按场景加载
-├── scripts/                 33 个工程脚本，全部带 selftest
-├── tools/                   20 个工艺工具 + 8 份工艺文档（实战沉淀，不参与技能安装，见下节）
+├── scripts/                 33 个工程脚本，全部带 selftest（技能本体）
+├── tools/                   20 个工艺工具，全部带 selftest（实战沉淀，不参与技能安装）
 ├── examples/demo-multi-ep/  最小多集样例（v2 布局，同时用于兼容回归）
-├── docs/                    开发导航与历史更新说明
+├── docs/                    22 份开发导航、工艺规范与调研档
 └── .github/workflows/       CI：33 脚本自检 + 技能体检 + 触发评测 + CLI 契约 + 端到端 + 迁移往返
 ```
 
-### `tools/`：技能之外，实战沉淀的另一套
+## `scripts/` 与 `tools/` 的分工
 
-`scripts/` 与 `tools/` 是**两套东西**，并存但职责不同：
+两套东西并存，职责不同：
 
 | | `scripts/` | `tools/` |
 |---|---|---|
@@ -190,11 +292,7 @@ git clone https://github.com/ADC1920/AI-Short-Drama-Studio.git "$env:USERPROFILE
 
 一个文件名装不下两个工具。完整说明见 [`tools/README.md`](tools/README.md)。
 
-`tools/` 里另含 6 个视频反推脚本（`rv_*`），把已有视频反向拆成「分镜表 + 可复制提示词」，与技能的「从零生产」链路互补。
-
-`SKILL.md` 末尾有完整的文件与脚本索引，说明每个文件该在什么时候读。`references/` 不必通读，按任务需要取用即可。
-
-安装后的技能会在用户项目里生成这样一套目录：
+## 安装后的项目目录
 
 ```
 <项目>/
@@ -212,7 +310,7 @@ git clone https://github.com/ADC1920/AI-Short-Drama-Studio.git "$env:USERPROFILE
 
 三份控制文件里不写故事内容——它们是控制面（`brief.md` 项目常量、`project-status.md` 状态与过期标记、`routing.md` 本轮路由），创作产物在 01-06 各目录。
 
-## 脚本
+## scripts/ 脚本清单
 
 | 脚本 | 用途 | 额外依赖 |
 |---|---|---|
@@ -250,13 +348,44 @@ git clone https://github.com/ADC1920/AI-Short-Drama-Studio.git "$env:USERPROFILE
 | `run_trigger_eval.py` | 触发评测：description 与触发话术表自洽（落点非空、文件真实存在、关键词覆盖）；`--live` 需 claude CLI | 无（`--live` 需 claude CLI） |
 | `add_toc.py` | 维护脚本：给 >100 行 reference 批量补目录（幂等） | 无 |
 
-依赖一次装齐：
+## tools/ 工具清单
+
+| 脚本 | 用途 |
+|---|---|
+| `rv_split.py` | 视频反推 01 切分：双引擎切点检测（默认 PySceneDetect，`--engine ffmpeg` 零依赖退路） |
+| `rv_evidence.py` | 视频反推 02 取证：每镜三帧、接触表、音轨、字幕、黑场静音 |
+| `rv_spec.py` | 视频反推 03 任务单：看图任务单与 spec 骨架 |
+| `rv_compile.py` | 视频反推 04 契约：13 条校验 + 编译分镜表与提示词包 |
+| `rv_pipeline.py` | 视频反推串联：四段一键跑，默认停在 03 |
+| `rv_common.py` | 视频反推共享底座：ffprobe 封装、时间码、sha256 |
+| `biz_check_script.py` | 走秀分镜脚本句法机检 |
+| `biz_lint_prompt.py` | 提示词词层机检（带走秀线专属步态锁与运镜三参数） |
+| `biz_check_seams.py` | 成片接缝六指标量化 |
+| `biz_qa_batch.py` | 一键验收：接缝量化 + 清单同源 |
+| `biz_manifest.py` | 生成清单（含场景 state） |
+| `biz_check_scene_plates.py` | 场景板机检 |
+| `biz_gen_scene_sheet.py` | 场景单生成 |
+| `biz_gen_script.py` | 脚本版本生成引擎 |
+| `biz_trim_clips.py` | 分镜统一裁切到整拍时长 |
+| `biz_archive_old_docx.py` | docx 旧版归档 |
+| `biz_fix_table_pagination.py` | docx 表格分页修复 |
+| `biz_style_code_blocks.py` | docx 代码块底纹与防跨页 |
+| `fit_table_columns.py` | docx 表格列宽按内容重排 |
+| `biz_check_double_root.py` | 技能双根核对与补链 |
+
+## 依赖
 
 ```bash
 pip install pillow numpy python-docx
 ```
 
-ffmpeg 仅 `check_seams.py`、`qa_batch.py`、`trim_clips.py`、`concat_clips.py`、`measure_ref.py` 的实拍部分需要，缺失时相关检查会自动跳过。
+ffmpeg 仅 `check_seams.py`、`qa_batch.py`、`trim_clips.py`、`concat_clips.py`、`measure_ref.py` 的实拍部分与全部 `rv_*` 需要，缺失时相关检查会自动跳过。
+
+视频反推的默认切点引擎另需：
+
+```bash
+pip install scenedetect
+```
 
 ## 示例项目
 
@@ -275,6 +404,7 @@ python scripts/studio.py check  examples/demo-multi-ep     # 应全部 PASS
 每个脚本都带 `--selftest`，改动后逐个跑一遍（与 CI 同一清单）：
 
 ```bash
+# 技能本体：33 个
 for s in validate_storyboard check_refs check_script init_project make_grid \
          archive_old_docx sync_entity check_double_root check_seams \
          fix_table_pagination qa_batch manifest trim_clips concat_clips \
@@ -283,6 +413,11 @@ for s in validate_storyboard check_refs check_script init_project make_grid \
          impact_graph measure_ref review_check novel_index \
          check_skill check_contract migrate_storyboard add_toc run_trigger_eval; do
   python "scripts/$s.py" --selftest || echo "FAIL $s"
+done
+
+# 工艺工具：20 个
+for f in tools/*.py; do
+  python "$f" --selftest || echo "FAIL $f"
 done
 ```
 
