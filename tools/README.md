@@ -68,9 +68,17 @@ python tools/rc_init.py <视频>                  # 建项目：切段 + 骨架
 python tools/rc_plan.py <项目>                  # 出任务单与提示词骨架
 # agent 看证据帧填 提示词/NNN.txt
 python tools/rc_check.py <项目>                 # 必须 errors 0
-python tools/rc_submit.py <项目> submit --all   # 生成
+python tools/rc_submit.py <项目> submit 001 002 # 生成指定段（--all 全量）
 python tools/rc_assemble.py <项目> --apply      # 组装成片（默认 dry-run）
 ```
+
+**组装三档**（迭代交付用 auto，最终成片用 require-all）：
+
+| 选项 | 行为 |
+|---|---|
+| 默认（auto） | 有哪段拼哪段，跳过的段在输出里列出；文件名带 `_partial<已拼>of<总数>` |
+| `--require-all` | 每段都必须有文件，缺一段即停——防止漏段被静默拼掉 |
+| `--only-generated` | 只拼已生成的段，不含原片段——预览替换效果用 |
 
 **三条硬约束**（写进代码，不是建议）：
 
