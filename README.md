@@ -166,10 +166,31 @@ git clone https://github.com/ADC1920/AI-Short-Drama-Studio.git "$env:USERPROFILE
 ├── SKILL.md                 主入口：十段路由、铁律、平台约束、排障、索引（触发示例 72 类）
 ├── references/              28 篇工艺文档，按场景加载
 ├── scripts/                 33 个工程脚本，全部带 selftest
+├── tools/                   20 个工艺工具 + 8 份工艺文档（实战沉淀，不参与技能安装，见下节）
 ├── examples/demo-multi-ep/  最小多集样例（v2 布局，同时用于兼容回归）
 ├── docs/                    开发导航与历史更新说明
 └── .github/workflows/       CI：33 脚本自检 + 技能体检 + 触发评测 + CLI 契约 + 端到端 + 迁移往返
 ```
+
+### `tools/`：技能之外，实战沉淀的另一套
+
+`scripts/` 与 `tools/` 是**两套东西**，并存但职责不同：
+
+| | `scripts/` | `tools/` |
+|---|---|---|
+| 来源 | 技能本体，随 `SKILL.md` 发布 | 真实生产线上沉淀的工艺 |
+| 定位 | 通用能力，覆盖十段路由 | 具体工艺线的机检与生成 |
+| 集成 | `studio.py check` 串联 | 独立调用，不依赖技能本体 |
+| 同步 | `sync_entity.py` 会同步到技能实体 | **不在同步范围** |
+
+**`biz_` 前缀不是装饰**：与 `scripts/` 同名的工具一律加该前缀，因为它们是**不同实现**而非版本差异。最典型的是 `check_script`——
+
+- `scripts/check_script.py` 查**剧本**：集号、模板占位、@引用、钩子、台词预算
+- `tools/biz_check_script.py` 查**分镜脚本**：素材绑定、机位、时序、画幅、@图编号
+
+一个文件名装不下两个工具。完整说明见 [`tools/README.md`](tools/README.md)。
+
+`tools/` 里另含 6 个视频反推脚本（`rv_*`），把已有视频反向拆成「分镜表 + 可复制提示词」，与技能的「从零生产」链路互补。
 
 `SKILL.md` 末尾有完整的文件与脚本索引，说明每个文件该在什么时候读。`references/` 不必通读，按任务需要取用即可。
 
