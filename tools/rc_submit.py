@@ -689,6 +689,76 @@ class LocalComfy:
                   + ("…" if len(dropped) > 6 else ""), flush=True)
         return new_api
 
+    def _ref_target(self, api):
+        """找接受参考图的那个节点 id（有 ref_images.ref_image_N 型输入）。
+
+        参考图不是随便挂在 LoadImage 上的——它们最终汇到一个模型节点
+        （MiniMaxH3ReferenceToVideo 一类）。摘多余槽要动的是这个节点。
+        """
+        for nid, n in api.items():
+            if any(k.startswith("ref_images.ref_image") for k in n["inputs"]):
+                return nid
+        return None
+
+    def prune_extra_refs(self, api, refs, ref_nodes, target_id, seg_id):
+        """角色数少于工作流参考图槽数时，摘掉多余的参考槽。
+
+        工作流可能按「最多 N 个角色」搭好 N 条参考图链路。单人段里多出来
+        的槽还挂着工作流自带的示例图（例如 139 = "裁剪 (1).png"），那个
+        文件在本机不存在，ComfyUI 直接判 Invalid image file 拒绝整个 prompt。
+
+        有两种做法，这里选摘除：把 target 上第 len(refs) 个及以后的
+        ref_images.* 输入删掉，再清理因此变成孤儿的节点。喂重复图也能过
+        校验，但会让模型误判成两个人——摘除才是语义正确的。
+
+        target_id 是接受参考图的那个节点（MiniMaxH3ReferenceToVideo 一类）。
+        """
+        target = api.get(str(target_id))
+        if not target:
+            return api
+        # 找出所有 ref_image_N 型输入，按序号排序
+        slots = sorted(
+            (k for k in target["inputs"]
+             if k.startswith("ref_images.ref_image")
+             or (k.startswith("ref_image_") and k[10:].isdigit())),
+            key=lambda k: int(k.rsplit("_", 1)[-1]))
+        extra = slots[len(refs):]
+        if not extra:
+            return api
+        removed_src = set()
+        for k in extra:
+            v = target["inputs"].pop(k)
+            if isinstance(v, list) and len(v) == 2:
+                removed_src.add(str(v[0]))
+        # 清理被摘槽位的上游。只删「纯参考图链」——以 LoadImage 为根、
+        # 且输出不再被任何人引用的节点。判据必须窄：从被摘槽位的直接来源
+        # 往上走，遇到 LoadImage 就停；走到的每个节点都要复核「摘除后是否
+        # 还有人引用」。不做泛化的「孤儿扫描」，那会把主链一起删掉
+        # （实测把 49 个节点删到 13，输出节点都没了）。
+        def prune_upstream(start_id):
+            stack = [str(start_id)]
+            guarded = 0
+            while stack and guarded < 64:
+                guarded += 1
+                nid = stack.pop()
+                node = api.get(nid)
+                if node is None:
+                    continue
+                # 还有别人引用它 → 保留
+                if not _only_used_by(api, nid, set()):
+                    continue
+                # 记下它的上游，再删自己
+                for v in node["inputs"].values():
+                    if isinstance(v, list) and len(v) == 2:
+                        stack.append(str(v[0]))
+                api.pop(nid, None)
+
+        for sid in removed_src:
+            prune_upstream(sid)
+        print(f"[local] {seg_id} 单/双人适配：摘除 {len(extra)} 个多余参考槽 "
+              f"{extra}", flush=True)
+        return api
+
     def fix_enum_values(self, api):
         """修正枚举值漂移与不可用能力。
 
@@ -831,6 +901,12 @@ class LocalComfy:
         for i, p in enumerate(refs):
             api[str(ref_nodes[i])]["inputs"]["image"] = self.upload(p, state)
 
+        # 角色数少于工作流参考槽数时，摘掉多余槽。不摘的话多余槽还挂着
+        # 工作流自带的示例图，本机没有那个文件，ComfyUI 判 Invalid image file
+        # 拒绝整个 prompt（实测 139 = "裁剪 (1).png"）。
+        api = self.prune_extra_refs(api, refs, ref_nodes,
+                                    self._ref_target(api), seg["id"])
+
         res = _request("POST", self.base + "/prompt", None,
                        data={"prompt": api, "client_id": uuid.uuid4().hex})
         pid = res.get("prompt_id")
@@ -868,6 +944,23 @@ class LocalComfy:
                         urls.append(f"{self.base}/view?filename={fn}"
                                     f"&subfolder={v.get('subfolder', '')}&type=output")
         return ("SUCCESS" if urls else "running"), urls, None
+
+
+def _only_used_by(api, nid, sources):
+    """节点 nid 的输出是否只被 sources 这些节点消费（没有别的下游）。
+
+    用于判断一个上游节点（如二号参考图的 LoadImage + Resize 链）是不是
+    已经孤立——孤立了才安全删除。有任何其他下游就不动，避免拆掉还在用的
+    分支。
+    """
+    for other_id, n in api.items():
+        if other_id == nid:
+            continue
+        for v in n["inputs"].values():
+            if isinstance(v, list) and len(v) == 2 and str(v[0]) == nid:
+                if other_id not in sources:
+                    return False
+    return True
 
 
 BACKENDS = {c.NAME: c for c in (RunningHub, Chenyu, ZZAI, LocalComfy)}
@@ -1335,8 +1428,46 @@ def selftest():
         assert api7["213"]["inputs"]["upscale_method"] == "bilinear", \
             "未配降级时合法值不该被改"
 
+        # 用例 11：单人段必须摘掉多余参考槽，且不能连带删掉主链。
+        # 实测：工作流按双人搭了两条参考链，单人段里 ref_image_1 还挂着
+        # 工作流自带的示例图（"裁剪 (1).png"），本机没有 → ComfyUI 判
+        # Invalid image file 拒绝整个 prompt。
+        ui3 = {"nodes": [
+            {"id": 1, "type": "LoadImage", "mode": 0,
+             "widgets_values_named": {"image": "ref1.png"}},
+            {"id": 2, "type": "LoadImage", "mode": 0,
+             "widgets_values_named": {"image": "裁剪 (1).png"}},
+            {"id": 3, "type": "Target", "mode": 0,
+             "inputs": [{"name": "ref_images.ref_image_0", "link": 1},
+                        {"name": "ref_images.ref_image_1", "link": 2}],
+             "widgets_values_named": {}},
+            {"id": 4, "type": "VHS_VideoCombine", "mode": 0,
+             "inputs": [{"name": "images", "link": 3}],
+             "widgets_values_named": {"filename_prefix": "x"}},
+        ], "links": [[1, 1, 0, 3, 0, "IMAGE"],
+                     [2, 2, 0, 3, 1, "IMAGE"],
+                     [3, 3, 0, 4, 0, "IMAGE"]]}
+        lb7 = make_local(ui3)
+        lb7._oi = {"LoadImage": {"input": {"required": {"image": [["ref1.png"], {}]}}},
+                   "Target": {"input": {"required": {}}},
+                   "VHS_VideoCombine": {"input": {"required": {}}}}
+        api8 = lb7.to_api()
+        target = lb7._ref_target(api8)
+        assert target == "3", f"参考图目标节点应是 3，实得 {target}"
+        api8 = lb7.prune_extra_refs(api8, ["r.png"], [], target, "001")
+        in3 = api8["3"]["inputs"]
+        assert "ref_images.ref_image_0" in in3, in3
+        assert "ref_images.ref_image_1" not in in3, f"多余槽未摘：{in3}"
+        assert "2" not in api8, "示例图 LoadImage 应被清掉"
+        # 主链一动不能动：目标节点与输出节点都必须在
+        assert target in api8, "目标节点被误删"
+        assert "4" in api8, "输出节点被误删"
+        assert any(v["class_type"] == "VHS_VideoCombine"
+                   for v in api8.values()), "输出节点全没了"
+
         print("selftest PASS（状态机四路径 / 调度解析 / 归档 / 未知后端 / 缺密钥提示 / "
-              "UI→API 转换+穿透+令牌清理 / 缺节点报错 / 替换重命名 / 枚举值纠错）")
+              "UI→API 转换+穿透+令牌清理 / 缺节点报错 / 替换重命名 / 枚举值纠错 / "
+              "单人段参考槽摘除且不伤主链）")
         return 0
     finally:
         import shutil
