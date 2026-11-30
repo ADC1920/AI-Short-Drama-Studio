@@ -1,6 +1,5 @@
 {
-  "_说明": "本地 ComfyUI 后端的实测配置样例。复制到项目根的 replica.json 后按需改 title / segments / 角色。两份配置分别对应 tools/workflows/ 下的两个工作流。",
-
+  "_说明": "本地 ComfyUI 后端的实测配置样例。复制到项目根的 replica.json 后按需改 title / segments / 角色。两份配置分别对应 tools/workflows/ 下的两个工作流。两者都是自包含的——不需要配 node_subst 或 enum_fallback。",
   "_样例一_视频替换": "用 h3-generic-video-replica.json：给源片 + 参考图，换人但保留原动作。",
   "示例_视频替换": {
     "schema": "replica/1",
@@ -24,32 +23,44 @@
       "endpoint": "http://127.0.0.1:8188",
       "workflow": "tools/workflows/h3-generic-video-replica.json",
       "nodes": {},
-      "node_subst": {
-        "ResizeShortestToNode": {
-          "to": "ResizeImagesByShorterEdge",
-          "rename": {
-            "image": "images",
-            "size": "shorter_edge"
-          }
-        }
-      },
+      "node_subst": {},
       "node_drop": [],
       "frames_unit": "frames",
-      "enum_fallback": {
-        "nvidia_rtx_vsr": "lanczos"
-      },
+      "enum_fallback": {},
       "concurrency": 1,
       "max_attempts": 1,
       "roles": {
         "明日香": {
           "label": "明日香（红棕双马尾 + 白色 QZZ 一字肩 + 牛仔短裤）",
-          "required": ["copper-auburn", "twin", "qz", "off-shoulder", "denim", "sneaker"],
-          "forbidden": ["white twin tails", "shirt dress", "cel shading"]
+          "required": [
+            "copper-auburn",
+            "twin",
+            "qz",
+            "off-shoulder",
+            "denim",
+            "sneaker"
+          ],
+          "forbidden": [
+            "white twin tails",
+            "shirt dress",
+            "cel shading"
+          ]
         },
         "大肥鱼": {
           "label": "大肥鱼（深蓝青渐变长发 + 白鳍耳饰 + 灰蓝开衫 + 格纹裙 + 鲸鱼尾）",
-          "required": ["navy", "teal", "wavy", "fin", "plaid", "whale"],
-          "forbidden": ["crimson-red", "ponytail", "cel shading"]
+          "required": [
+            "navy",
+            "teal",
+            "wavy",
+            "fin",
+            "plaid",
+            "whale"
+          ],
+          "forbidden": [
+            "crimson-red",
+            "ponytail",
+            "cel shading"
+          ]
         }
       }
     },
@@ -59,7 +70,6 @@
       "metadata": {}
     }
   },
-
   "_样例二_图生视频": "用 h3-text-to-video.json：只给参考图 + 时长，从零生成。无源片，node 号必须显式写。",
   "示例_图生视频": {
     "schema": "replica/1",
@@ -85,7 +95,11 @@
       "nodes": {
         "prompt": "263",
         "frames": "259",
-        "refs": ["49", "50", "51"]
+        "refs": [
+          "49",
+          "50",
+          "51"
+        ]
       },
       "node_subst": {},
       "node_drop": [],
@@ -101,7 +115,6 @@
       "metadata": {}
     }
   },
-
   "_字段速查": {
     "kind": "local | runninghub | chenyu | zzai",
     "workflow": "工作流 json 路径，UI 格式或 API 格式都认",
@@ -114,9 +127,7 @@
     "max_attempts": "同一段连续失败几次放弃",
     "roles": "rc_check 用它核对提示词是否写出了参考图的身份特征"
   },
-
   "_并发提醒": "本地 ComfyUI 单卡：concurrency 设 1。设 2 以上会让两个任务抢显存，实测 16GB 卡跑 H3 高分辨率阶段已占满 19.9GB（含换页），并发必 OOM。",
-
   "_实测基线": {
     "video_replace": "39 帧段约 2 分钟出片（1056x608，24fps，含 AAC）",
     "text_to_video": "277 帧段约 8 分钟出片（1664x928，24fps，含 AAC）。低分辨率 152s + 高分辨率 6 步 × 59s",

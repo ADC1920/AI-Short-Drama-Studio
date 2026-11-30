@@ -19,28 +19,31 @@
 
 ### 通用视频复刻（h3-generic-video-replica）
 
+**自包含**：文件里已把本机不可用的节点提前换好，配 `backend.kind = local` 后：
+
+- ComfyUI 界面直接打开无红色缺失节点
+- 界面手动跑不会因缺库报错
+- `rc_submit` 跑不需要配 `node_subst` / `enum_fallback`
+
 ```json
 "backend": {
   "kind": "local",
   "workflow": "tools/workflows/h3-generic-video-replica.json",
-  "nodes": {},
-  "node_subst": {
-    "ResizeShortestToNode": {
-      "to": "ResizeImagesByShorterEdge",
-      "rename": {"image": "images", "size": "shorter_edge"}
-    }
-  },
-  "enum_fallback": {"nvidia_rtx_vsr": "lanczos"},
-  "frames_unit": "frames"
+  "concurrency": 1,
+  "max_attempts": 1
 }
 ```
 
-`nodes` 留空即可——按 class_type 自动推断：提示词 `138`（PrimitiveStringMultiline）、帧数 `343`（INTConstant，title=总帧数）、视频 `144`（VHS_LoadVideo）。
+文件内已做的四类替换（相对原始工作流）：
 
-两条必需适配（不配就跑不动，原因见下节）：
+| 原节点 | 处置 | 原因 |
+|---|---|---|
+| `ResizeShortestToNode` ×9（2 启用 + 7 旁路） | → `ResizeImagesByShorterEdge`，输入名 `image`→`images`、`size`→`shorter_edge` | 依赖 `ComfyUI-LogicUtils`，本机未装 |
+| `ReservedVRAMSetter` ×2 | 删除并直连上下游 | 纯显存控制，不影响正确性 |
+| `UniBlockSwap` / `UniBlockSwapTE` ×3（旁路） | 删除并直连上下游 | 插件不在本机 |
+| `upscale_method: nvidia_rtx_vsr` | → `lanczos` | 该值在签名里列着但运行时要 `nvvfx` 库 |
 
-- `node_subst`：本机没装 `ComfyUI-LogicUtils`（`ResizeShortestToNode` 属于它）。替换节点的输入名也不同，必须带 `rename`，否则报 `required_input_missing`。
-- `enum_fallback`：工作流的 `ImageResizeKJv2` 用了 `nvidia_rtx_vsr`。这个值在节点签名里**列着**，但运行时要 `nvvfx` 库——本机没装，会在跑一半时 ImportError。所以降级必须显式声明，不能靠「值是否合法」判断。
+实测：39 帧段出片 1056×608 / 24fps / 1.625s / AAC，与未做替换时一致。
 
 ### 图生视频（h3-text-to-video）
 
