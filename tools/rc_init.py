@@ -38,29 +38,34 @@ import rv_common as C           # noqa: E402
 TAG = "rc_init"
 
 
-def build_segments(shots, fps, max_frames, min_frames=1):
+def build_segments(shots, fps, max_frames, min_frames=RC.FRAME_BASE):
     """镜头区间 → 复刻段表。
 
-    返回 (segments, notes)。notes 逐条说明某段为什么被均分，供报告与下游核对。
-    均分产生的段标 split=True；只有原生切点才 split=False。
+    两条边界都必须处理，只是方向相反：
+      · 太长的镜头按 --max-frames 均分（H3 单段上限）；
+      · 太短的镜头**向后合并**到相邻段（H3 单段下限 22 帧）。
+        不合并的代价是实打实的：实测一条 MV 有 120/214 段短于 22 帧，
+        每段都要补到 22 帧再在组装时裁回去，生成量翻倍、内容还是编的。
+    合并后的段标 merged=True，边界不是原生切点，报告里必须写明。
+
+    返回 (segments, notes)。notes 逐条说明某段为什么被均分或合并。
     """
     segments, notes = [], []
     max_sec = max_frames / fps if fps else 0
+
+    # 第一遍：按上限均分长镜头，得到候选段
+    raw = []
     for sh in shots:
         dur = sh["end"] - sh["start"]
-        # 单镜头帧数：用 start_frame/end_frame 的差值，不用 dur*fps 二次取整
         frames = int(sh["end_frame"]) - int(sh["start_frame"])
-        if frames < min_frames:
-            notes.append(f"{sh['id']}: {frames} 帧低于下限 {min_frames}，已丢弃")
+        if frames < 1:
             continue
         if not max_sec or dur <= max_sec * 1.01:
-            segments.append({
-                "start": round(sh["start"], 3), "end": round(sh["end"], 3),
-                "frames": frames, "split": bool(sh.get("split", False)),
-                "from_shot": sh["id"],
-            })
+            raw.append({"start": sh["start"], "end": sh["end"], "frames": frames,
+                        "split": bool(sh.get("split", False)), "from_shot": sh["id"],
+                        "sf": int(sh["start_frame"]), "merged_shots": [sh["id"]]})
             continue
-        n = int(-(-dur // max_sec))          # 向上取整
+        n = int(-(-dur // max_sec))
         step = dur / n
         notes.append(
             f"{sh['id']}: {dur:.3f}s / {frames} 帧超过单段上限 {max_frames} 帧，均分 {n} 段"
@@ -70,33 +75,118 @@ def build_segments(shots, fps, max_frames, min_frames=1):
             en = sh["end"] if i == n - 1 else sh["start"] + step * (i + 1)
             sf = int(sh["start_frame"] + round((st - sh["start"]) * fps))
             ef = int(sh["start_frame"] + round((en - sh["start"]) * fps))
-            segments.append({
-                "start": round(st, 3), "end": round(en, 3),
-                "frames": max(1, ef - sf), "split": True,
-                "from_shot": sh["id"],
-            })
-    # 段号统一三位，按时间顺序
-    for i, s in enumerate(segments, 1):
+            raw.append({"start": round(st, 3), "end": round(en, 3),
+                        "frames": max(1, ef - sf), "split": True,
+                        "from_shot": sh["id"], "sf": sf,
+                        "merged_shots": [f"{sh['id']}.{i + 1}"]})
+
+    # 第二遍：把短于 min_frames 的段合并到邻居
+    # 策略：优先并入后一段（保持时间顺序连续）；末段则并入前一段。
+    # 合并后若仍不足下限，继续尝试——直到只剩一段（整片都短于下限）。
+    i = 0
+    while i < len(raw) and len(raw) > 1:
+        cur = raw[i]
+        if cur["frames"] >= min_frames:
+            i += 1
+            continue
+        if i + 1 < len(raw):
+            nxt = raw[i + 1]
+            merged_from = cur["merged_shots"] + nxt["merged_shots"]
+            notes.append(
+                f"{cur['from_shot']}: {cur['frames']} 帧短于下限 {min_frames}，"
+                f"并入后一段 {nxt['from_shot']}（{cur['frames']}+{nxt['frames']} 帧）")
+            raw[i:i + 2] = [{
+                "start": cur["start"], "end": nxt["end"],
+                "frames": cur["frames"] + nxt["frames"],
+                "split": False, "merged": True,
+                "from_shot": cur["from_shot"], "sf": cur["sf"],
+                "merged_shots": merged_from,
+            }]
+        else:
+            # 末段：并入前一段
+            prev = raw[i - 1]
+            merged_from = prev["merged_shots"] + cur["merged_shots"]
+            notes.append(
+                f"{cur['from_shot']}: {cur['frames']} 帧短于下限 {min_frames}，"
+                f"并入前一段 {prev['from_shot']}（{prev['frames']}+{cur['frames']} 帧）")
+            raw[i - 1:i + 1] = [{
+                "start": prev["start"], "end": cur["end"],
+                "frames": prev["frames"] + cur["frames"],
+                "split": False, "merged": True,
+                "from_shot": prev["from_shot"], "sf": prev["sf"],
+                "merged_shots": merged_from,
+            }]
+            i = max(0, i - 1)
+
+    # 第三遍：合并后可能又超上限，再按上限拆开
+    final = []
+    for s in raw:
+        if s["frames"] <= max_frames:
+            final.append(s)
+            continue
+        dur = s["end"] - s["start"]
+        n = int(-(-dur // max_sec)) if max_sec else 1
+        step = dur / n
+        notes.append(
+            f"{s['from_shot']}: 合并后 {s['frames']} 帧超过上限 {max_frames}，再拆 {n} 段")
+        for k in range(n):
+            st = s["start"] + step * k
+            en = s["end"] if k == n - 1 else s["start"] + step * (k + 1)
+            sf = s["sf"] + int(round((st - s["start"]) * fps))
+            ef = s["sf"] + int(round((en - s["start"]) * fps))
+            final.append({"start": round(st, 3), "end": round(en, 3),
+                          "frames": max(1, ef - sf), "split": True, "merged": True,
+                          "from_shot": s["from_shot"], "sf": sf,
+                          "merged_shots": s["merged_shots"]})
+
+    for i, s in enumerate(final, 1):
         s["id"] = f"{i:0{RC.SEG_DIGITS}d}"
-    return segments, notes
+        s.setdefault("merged", False)
+    return final, notes
 
 
-def cut_segments(src, segments, src_dir, dry_run):
-    """按段表切出源片。命名 `NNN <frames>.mp4`，与老复刻包一致。"""
+def cut_segments(src, segments, src_dir, dry_run, fps=None):
+    """按段表切出源片。命名 `NNN <frames>.mp4`，与老复刻包一致。
+
+    必须用帧号裁剪（trim=start_frame/end_frame），不能用秒：
+    `trim=start=50.767:end=51.7` 这种写法里，浮点秒落在两帧之间，
+    ffmpeg 取整方向不定，实测 128 段里有 13 段少出 1–2 帧。少一帧就会在
+    组装阶段撞上「实际帧数少于原始帧数」而整条停下。
+
+    段表里的 start/end 只用于人读与报告；真正的边界是 start_frame/end_frame。
+    """
     written = []
     for s in segments:
         dest = src_dir / f"{s['id']} {s['frames']}.mp4"
         if dry_run:
             written.append((dest, False))
             continue
+        sf, ef = int(s["sf"]), int(s["sf"]) + int(s["frames"])
+        vf = f"trim=start_frame={sf}:end_frame={ef},setpts=PTS-STARTPTS"
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
-               "-vf", f"trim=start={s['start']:.3f}:end={s['end']:.3f},"
-                      f"setpts=PTS-STARTPTS",
-               "-an", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
-               str(dest)]
+               "-vf", vf, "-an", "-c:v", "libx264", "-crf", "12",
+               "-pix_fmt", "yuv420p"]
+        if fps:
+            # 传原始分数串（'30/1' / '30000/1001'），不要传浮点：
+            # 29.97 被写成 29.97 会变成 2997/100，与源时间基不一致
+            rate = fps if isinstance(fps, str) else f"{float(fps):.6f}".rstrip("0").rstrip(".")
+            cmd += ["-r", str(rate)]
+        cmd.append(str(dest))
         r = C.run(cmd)
         if r.returncode != 0:
             raise RuntimeError(f"切段失败 {s['id']}：{r.stderr.strip()[-400:]}")
+        # 切完立刻核对帧数：这里少一帧，组装阶段就会整条停下，要尽早暴露
+        try:
+            got = int(C.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                             "-count_frames", "-show_entries", "stream=nb_read_frames",
+                             "-of", "csv=p=0", str(dest)]).stdout.split(",")[0])
+        except (ValueError, IndexError):
+            got = -1
+        if got != s["frames"]:
+            raise RuntimeError(
+                f"切段帧数不符 {s['id']}：期望 {s['frames']}，实得 {got}"
+                f"（帧号 {sf}–{ef}）。源片可能不是恒定帧率，"
+                f"或有损坏帧——用 ffprobe -count_frames 核对源片总帧数")
         written.append((dest, True))
     return written
 
@@ -147,7 +237,8 @@ def make_config(segments, meta, args):
             {"id": s["id"], "frames": s["frames"],
              "padded_frames": RC.pad_frames(s["frames"]),
              "role": "", "source": f"补齐生成用/{s['id']} {s['frames']}.mp4",
-             "split": s["split"], "from_shot": s["from_shot"],
+             "split": s["split"], "merged": s.get("merged", False),
+             "from_shot": s["from_shot"], "merged_shots": s.get("merged_shots", []),
              "start": s["start"], "end": s["end"]}
             for s in segments
         ],
@@ -185,25 +276,44 @@ def ensure_dirs(root, dry_run):
 
 
 def scan_cuts(src, max_frames, fps, args):
-    """用 rv_split 的检测器拿原生镜头。失败时退到「整片一段」。"""
+    """用 rv_split 的检测器拿原生镜头。失败时退到「整片一段」。
+
+    时长口径：用 total_frames / fps 而不是容器 duration。两者能差一帧
+    （实测 218.337s 的片，duration×fps=6550 而真实 6549 帧），差这一帧
+    就会让末段帧号越界、切出来少一帧。
+    """
     try:
         import rv_split as S
-        duration = C.video_meta(src)["duration"]
+        n_frames = total_frames(src)
         scores, times = S.scan_scores(src)
+        # scan_scores 的时间戳条数就是解码出的真实帧数，比容器声明更可信。
+        # 两者不一致时以解码结果为准——容器头可以写错，解出来的帧不会。
+        if times and len(times) > 0:
+            n_frames = min(n_frames, len(times))
+        duration = n_frames / float(fps)
         cuts, thr, diag = S.detect_cuts(scores, times)
         shots = S.build_shots(times, cuts, duration, fps,
                               max_shot_sec=None,
                               scores=scores,
                               fps_for_frames=fps)
+        # 夹紧末镜：场景检测给的末镜帧号可能按容器时长算，越过真实总帧数
+        if shots:
+            shots[-1]["end_frame"] = min(int(shots[-1]["end_frame"]), n_frames)
+            shots[-1]["end"] = round(shots[-1]["end_frame"] / float(fps), 3)
         return shots, {"engine": "scene-detect", "cuts": len(cuts),
-                       "threshold": round(thr, 4), "diag": diag}
+                       "threshold": round(thr, 4), "diag": diag,
+                       "total_frames": n_frames}
     except Exception as e:               # noqa: BLE001 — 检测失败必须显式降级并留痕
         meta = C.video_meta(src)
-        frames = int(round(meta["duration"] * fps))
-        return [{"id": "S001", "start": 0.0, "end": meta["duration"],
-                 "dur": meta["duration"], "start_frame": 0,
+        try:
+            frames = total_frames(src)
+        except RuntimeError:
+            frames = int(round(meta["duration"] * fps))
+        return [{"id": "S001", "start": 0.0, "end": frames / float(fps),
+                 "dur": frames / float(fps), "start_frame": 0,
                  "end_frame": frames, "split": False}], \
-               {"engine": "whole-video-fallback", "error": str(e)[:300]}
+               {"engine": "whole-video-fallback", "error": str(e)[:300],
+                "total_frames": frames}
 
 
 def read_legacy_tables(src_dir):
@@ -315,6 +425,33 @@ def run_legacy(args):
     return 0
 
 
+def total_frames(src):
+    """源片真实总帧数。必须用 nb_frames/nb_read_frames，不能用 duration×fps。
+
+    实测：一条 218.337s / 30fps 的片，duration×fps = 6550，真实只有 6549 帧。
+    用时长算会让末段帧号越界一帧，切出来少一帧，组装阶段整条停下。
+    """
+    r = C.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+               "-count_frames", "-show_entries", "stream=nb_read_frames",
+               "-of", "csv=p=0", str(src)])
+    try:
+        n = int(r.stdout.split(",")[0].strip())
+        if n > 0:
+            return n
+    except (ValueError, IndexError):
+        pass
+    # 退路：容器声明的 nb_frames（不解码，快，但个别容器没有）
+    r = C.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+               "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(src)])
+    try:
+        n = int(r.stdout.split(",")[0].strip())
+        if n > 0:
+            return n
+    except (ValueError, IndexError):
+        pass
+    raise RuntimeError(f"读不到源片总帧数：{src}")
+
+
 def run(args):
     root = Path(args.out).resolve() if args.out else Path.cwd()
 
@@ -358,7 +495,8 @@ def run(args):
         return 2
 
     shots, cut_diag = scan_cuts(src, max_frames, fps, args)
-    segments, notes = build_segments(shots, fps, max_frames)
+    min_frames = max(1, getattr(args, "min_frames", RC.FRAME_BASE))
+    segments, notes = build_segments(shots, fps, max_frames, min_frames)
     if not segments:
         print("[错误] 没有切出任何段")
         return 2
@@ -389,7 +527,7 @@ def run(args):
         return 0
 
     src_dir = RC.dirs(root)["src"]
-    cut_segments(src, segments, src_dir, dry_run=False)
+    cut_segments(src, segments, src_dir, dry_run=False, fps=fps)
     audio = RC.dirs(root)["src"] / "原片音轨.m4a"
     if meta["has_audio"]:
         extract_audio(src, audio, args.audio_offset, dry_run=False)
@@ -437,7 +575,7 @@ def selftest():
             {"id": "S002", "start": 1.0, "end": 20.0, "dur": 19.0,
              "start_frame": 24, "end_frame": 480, "split": False},
         ]
-        segs, notes = build_segments(shots, fps, max_frames=141)
+        segs, notes = build_segments(shots, fps, max_frames=141, min_frames=22)
         # 141 帧 @24fps = 5.875s；19s ÷ 5.875 = 3.23 → 向上取整 4 段，加首段共 5 段
         assert len(segs) == 5, f"应为 1 + 4 段，实得 {len(segs)}"
         assert segs[0]["frames"] == 24 and not segs[0]["split"]
@@ -445,7 +583,31 @@ def selftest():
         assert sum(s["frames"] for s in segs) == 480, \
             f"帧数总和应守恒 480，实得 {sum(s['frames'] for s in segs)}"
         assert all(s["frames"] <= 141 for s in segs), "均分后仍超上限"
-        assert len(notes) == 1 and "均分" in notes[0]
+        assert any("均分" in n for n in notes)
+
+        # 用例 1b：碎段必须合并——这是实测 120/214 段短于 22 帧的回归用例。
+        # MV 快切素材里 9 帧（0.3s）镜头成片出现，不合并会让生成量翻倍
+        # （每段补到 22 帧再在组装时裁回 9 帧，内容还是模型编的）。
+        tiny = [{"id": f"S{i:03d}", "start": i * 0.3, "end": (i + 1) * 0.3,
+                 "dur": 0.3, "start_frame": i * 9, "end_frame": (i + 1) * 9,
+                 "split": False} for i in range(10)]
+        msegs, mnotes = build_segments(tiny, fps, max_frames=141, min_frames=22)
+        assert sum(s["frames"] for s in msegs) == 90, \
+            f"合并后帧数应守恒 90，实得 {sum(s['frames'] for s in msegs)}"
+        # 22 帧下限：9×3=27 够，9×2=18 不够 → 每 3 个 9 帧镜头并成 27 帧
+        assert all(s["frames"] >= 22 for s in msegs), \
+            f"合并后不应有短于 22 帧的段：{[s['frames'] for s in msegs]}"
+        assert all(s["merged"] for s in msegs), "合并出来的段必须标 merged"
+        assert any("并入" in n for n in mnotes), "notes 应写明合并动作"
+        # 合并不能改变总时长
+        assert abs(sum(s["end"] - s["start"] for s in msegs) - 3.0) < 1e-6, \
+            "合并后总时长应守恒 3.0s"
+
+        # 用例 1c：整片只有一段且短于下限时不能死循环
+        one = [{"id": "S001", "start": 0.0, "end": 0.2, "dur": 0.2,
+                "start_frame": 0, "end_frame": 5, "split": False}]
+        osegs, _ = build_segments(one, fps, max_frames=141, min_frames=22)
+        assert len(osegs) == 1 and osegs[0]["frames"] == 5, "单段时原样返回"
         # 用例 2：帧数补齐档位——所有段都落在 H3 档位上
         for s in segs:
             assert RC.is_valid_frames(RC.pad_frames(s["frames"]))
@@ -465,6 +627,14 @@ def selftest():
             assert p.is_file(), f"缺源片 {p}"
             assert s["padded_frames"] >= s["frames"], "补齐帧数不应小于原始帧数"
             assert RC.is_valid_frames(s["padded_frames"]), "补齐帧数不在档位上"
+            # 规则：切出的源片帧数必须与段表声明一致。
+            # 秒级 trim 的浮点边界会少出 1–2 帧，实测 128 段里 13 段不符。
+            got = int(C.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                             "-count_frames", "-show_entries",
+                             "stream=nb_read_frames", "-of", "csv=p=0",
+                             str(p)]).stdout.split(",")[0])
+            assert got == s["frames"], \
+                f"{s['id']} 切出 {got} 帧，段表声明 {s['frames']} 帧"
         assert (proj / "补齐生成用" / "段表.csv").is_file()
         assert RC.load_config(proj)["segments"][0]["role"] == "", "角色默认应为空"
         # 用例 4：--reindex 幂等且能刷新档位
@@ -491,6 +661,9 @@ def main():
     ap.add_argument("--fps", type=float, help="生成帧率（默认取源片）")
     ap.add_argument("--max-frames", type=int, default=141,
                     help="单段最大帧数（默认 141 = 22+17×7，约 5.9s@24fps）")
+    ap.add_argument("--min-frames", type=int, default=RC.FRAME_BASE,
+                    help=f"单段最小帧数（默认 {RC.FRAME_BASE} = H3 下限）。"
+                         "过短的相邻镜头会合并——不合并会让生成量翻倍")
     ap.add_argument("--audio-offset", type=float, default=0.0,
                     help="原片音轨裁掉的开头秒数（默认 0）")
     ap.add_argument("--title", help="项目标题（默认取视频文件名）")
