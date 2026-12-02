@@ -277,7 +277,16 @@ def run(args):
                                            else "auto")
     items, skipped = plan(cfg, root, mode)
     if not items:
-        print("[错误] 没有任何可用段：先跑 rc_submit 生成，或检查 补齐生成用/ 是否切好")
+        # 区分两种空：一段都不需要生成（该走原片却没找到源片）vs 全都要生成但都还没出结果。
+        need_gen = sum(1 for s in cfg["segments"]
+                       if RC.needs_generation(cfg, s["id"]))
+        if need_gen == len(cfg["segments"]):
+            print(f"[错误] 没有任何可用段：{need_gen} 段全部需要生成，但 "
+                  f"{RC.dirs(root)['out'].name}/ 下还没有生成结果。"
+                  "先跑 tools/rc_submit.py 生成，或用 --require-all 在缺段时报明细")
+        else:
+            print(f"[错误] 没有任何可用段：检查 {RC.dirs(root)['src'].name}/ "
+                  "是否切好、replica.json 的 segments[].source 路径是否正确")
         return 1
     # all 模式要求一段不少；auto / generated 允许跳过，但必须报清楚跳了哪些
     if skipped:
@@ -366,7 +375,7 @@ def selftest():
         # 比例取实测会翻车的档：39 帧的生成片要裁到 29 帧（多 34%）。
         # 用 trim=end_frame 时这个比例会被 -r 重采样填回，裁不干净。
         root = tmp / "proj"
-        (root / "补齐生成用").mkdir(parents=True)
+        (root / "分段生成用").mkdir(parents=True)
         (root / "完成分段").mkdir(parents=True)
         for sid, gen_frames, size in (("001", 39, "320x240"), ("002", 73, "320x240"),
                                       ("003", 39, "240x180")):
@@ -375,12 +384,12 @@ def selftest():
                        "-i", f"testsrc2=s={size}:d={gen_frames / 24:.3f}:r=24",
                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(p)])
             assert r.returncode == 0, r.stderr[-200:]
-        audio = root / "补齐生成用" / "原片音轨.m4a"
+        audio = root / "原片音轨.m4a"
         r = C.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
                    "-i", "sine=frequency=440:duration=6", "-c:a", "aac", str(audio)])
         assert r.returncode == 0, r.stderr[-200:]
         cfg = {"schema": "replica/1", "title": "st", "fps": 24, "audio_offset": 0,
-               "audio_source": "补齐生成用/原片音轨.m4a",
+               "audio_source": "原片音轨.m4a",
                "segments": [
                    {"id": "001", "frames": 29, "padded_frames": 39, "role": "甲"},
                    {"id": "002", "frames": 60, "padded_frames": 73, "role": "甲"},

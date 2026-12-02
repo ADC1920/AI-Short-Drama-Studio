@@ -32,14 +32,22 @@ import rv_common as C           # noqa: E402
 DEFAULT_BATCH = 5
 FRAME_POINTS = (("first", 0.06), ("mid", 0.5), ("last", 0.94))
 
-# 六段结构。顺序固定——rc_check 会核对顺序，模型也按这个顺序读。
+# 提示词契约：中文单段 · 分号串联（h3-ref2va-subject-replace 定版格式）。
+# 骨架里的字面串就是 rc_check 的判定依据，两处必须一致。
+ROLE_CARD_TPL = ("<Picture {n}> 是同一个角色的正面、侧面、背面三个全身视角和一处头部特写"
+                 "并排的四视图角色卡，角色卡不作为画面内容，只做参考使用，角色卡——"
+                 "TODO（按第 {n} 张参考图写 5~11 项外观锚点，逗号分隔，每项「名词 + 主色」）")
+REPLACE_TPL = "用 <Picture {n}> 替换参考视频里那个[TODO 源片角色可辨识特征：靠衣着唯一指认]"
+TAIL_TODO = "TODO（场景类型 + 叠加层处理句 + 音频整轨 1:1 保留）"
+ROLE_CARD_MARK_FOR_TEST = "四视图角色卡"
+REPLACE_TPL_PREFIX = "替换参考视频里那个"
+AUDIO_LINE_FOR_TEST = "音频整轨 1:1 保留"
+
+# 骨架固定段（顺序即 rc_check 的检查顺序）：角色卡句 → 替换句 → 收尾句
 SECTIONS = [
-    ("subject_definitions", "角色定义：每人一行 <Subject N>，写全外貌并绑定 <Picture N>"),
-    ("summary", "一句话任务说明，以 [video editing + reference generation] 开头"),
-    ("retention_analysis", "保留与不保留：fully_preserved / partially_preserved / 不保留项"),
-    ("detailed_description", "逐拍动作与镜头，带 HH:MM.mmm 时间戳"),
-    ("overall_soundscape", "环境声与同期声"),
-    ("non_diegetic_music", "配乐说明"),
+    ("role_cards", "每张参考图一句：<Picture N> 是同一个角色的…四视图角色卡——5~11 项外观锚点"),
+    ("replace", "用 <Picture N> 替换参考视频里那个{源片角色可辨识特征}，多角色用逗号串联"),
+    ("tail", "场景类型定性 + 叠加层处理句 + 音频整轨 1:1 保留；有背景图时另加场景锚点句"),
 ]
 
 QUESTIONS = [
@@ -60,7 +68,7 @@ PLAN_TEMPLATE = """\
 
 ## 硬规则（违反任一条，rc_check 会拦住）
 
-1. **外貌必须按参考图重写。** 参考图在 `替换用参考图/`，文件名就是角色名。
+1. **外貌必须按参考图重写。** 参考图在 `角色替换参考图/`，文件名就是角色名。
    不许照搬任何现成提示词，即使参考图与样例一模一样也要逐段重写。
 2. **只写看得见的。** 焦段、灯位高度、画外动作、台词——单帧看不出的进 `uncertain`。
 3. **不写空词。** 「电影感」「高级感」「大片感」不产生画面信息，直接判 FAIL。
@@ -99,44 +107,23 @@ SEG_BLOCK = """\
 """
 
 
-def skeleton_text(cfg, seg, roles):
-    """六段骨架。语义处写 TODO，结构处写死——agent 只需填空不必背结构。
+def skeleton_text(cfg, seg, roles, pending=False):
+    """中文单段骨架。语义处写 TODO，结构处写死——agent 只需填空不必背结构。
 
-    骨架里不写角色名：rc_check 的 R05 禁止正文出现角色名，骨架若带名字，
-    填充前就先报一条假错，掩盖真正的问题。
+    格式定版于 h3-ref2va-subject-replace/references/format-spec.md：
+    单段、分号串联、视觉内容不复述。骨架里不写角色名——rc_check 的 R05
+    禁止正文出现角色名，骨架若带名字，填充前就先报假错。
+
+    pending=True（建包时 --all-segments 预生成）：此时 role 还没填，不能断定
+    「本段不需要生成」，只能写待定——否则填完 role 后骨架里那句断言会误导。
     """
-    subj_lines = []
-    for i in range(1, len(roles) + 1):
-        subj_lines.append(
-            f"<Subject {i}> is the person in <Picture {i}>, preserving identity exactly: "
-            f"TODO（按第 {i} 张参考图写全：脸、头发、服装、鞋、可见配饰）")
-    if not subj_lines:
-        subj_lines.append("TODO（本段不需要生成；如需生成请先在 replica.json 填 role）")
-    return "\n".join([
-        "subject_definitions:",
-        "<Video 1> is the source clip this segment is edited from.",
-        *subj_lines,
-        "",
-        "summary:",
-        "[video editing + reference generation] The target video is an edited version of <Video 1>.",
-        f"TODO（一句话说明 {seg['id']} 这一段要做什么；换脸段补 This is a face swap, not a preservation.）",
-        "",
-        "retention_analysis:",
-        "fully_preserved: TODO（原片里必须原样保留的：背景、灯光、机位、动作节奏）",
-        "partially_preserved: TODO（保留但换人/换风格的部分）",
-        "TODO（不保留项：原片服装、字幕、歌词、台标、水印）",
-        "",
-        "detailed_description:",
-        "TODO（逐拍写动作与镜头，每拍带 HH:MM.mmm 时间戳；"
-        f"本段 {seg['frames']} 帧，按视频帧率换算）",
-        "",
-        "overall_soundscape:",
-        "TODO（环境声与同期声；本段音轨是否保留原声）",
-        "",
-        "non_diegetic_music:",
-        "TODO（配乐；没有就写 no non-diegetic music）",
-        "",
-    ])
+    if not roles:
+        return (f"TODO（{'建包时 role 未填；定下出镜角色后补角色卡句 + 替换句，' if pending else '本段不需要生成；如需生成请先在 replica.json 填 role，'}"
+                f"格式见 h3-ref2va-subject-replace 的 format-spec）\n")
+
+    cards = [ROLE_CARD_TPL.format(n=i) for i in range(1, len(roles) + 1)]
+    subs = "，".join(REPLACE_TPL.format(n=i) for i in range(1, len(roles) + 1))
+    return "；".join([*cards, subs, TAIL_TODO]) + "。\n"
 
 
 def extract_three(src, out_dir, seg_id):
@@ -194,23 +181,28 @@ def run(args):
     roles_cfg = RC.roles_of(cfg)
     all_roles = RC.role_names(cfg)
     only = set(args.only) if args.only else None
+    all_segments = getattr(args, "all_segments", False)
 
     todo, skipped, existing = [], [], []
     for seg in cfg["segments"]:
         if only and seg["id"] not in only:
             continue
-        if not RC.needs_generation(cfg, seg["id"]):
+        # --all-segments：建包时 role 还没填，也要让每段都有骨架文件可写。
+        # 正常模式只给需生成的段建，用原片的段不建。
+        if not all_segments and not RC.needs_generation(cfg, seg["id"]):
             skipped.append(seg["id"])
             continue
         todo.append(seg)
 
-    if not all_roles:
+    if not all_roles and not all_segments:
         print("[提示] replica.json 里所有段的 role 都是空的——"
               "没有任何段需要生成。先填 role 再来。")
 
-    # 参考图检查：缺图必须在写提示词之前暴露，不能等到提交才失败
+    # 参考图检查：缺图必须在写提示词之前暴露，不能等到提交才失败。
+    # --all-segments（建包预生成骨架）豁免：骨架里不写角色名，不需要图；
+    # 真填提示词时要核对身份，那时缺图会在 rc_check 的 R10 报出来。
     missing_refs = [r for r in all_roles if RC.ref_path(root, r) is None]
-    if missing_refs:
+    if missing_refs and not all_segments:
         print(f"[错误] 缺参考图：{', '.join(missing_refs)}"
               f"（放到 {d['ref']}，文件名就是角色名）")
         return 2
@@ -228,7 +220,8 @@ def run(args):
         else:
             made.append(seg["id"])
             if not args.dry_run:
-                pp.write_text(skeleton_text(cfg, seg, roles), encoding="utf-8")
+                pp.write_text(skeleton_text(cfg, seg, roles, pending=all_segments),
+                              encoding="utf-8")
         if args.dry_run:
             fr = {k: f"（dry-run 未抽帧）" for k, _ in FRAME_POINTS}
         else:
@@ -281,20 +274,20 @@ def selftest():
     tmp = Path(tempfile.mkdtemp(prefix="rc_plan_st_"))
     try:
         root = tmp / "proj"
-        (root / "补齐生成用").mkdir(parents=True)
-        (root / "替换用参考图").mkdir(parents=True)
+        (root / "分段生成用").mkdir(parents=True)
         (root / "提示词").mkdir(parents=True)
+        (root / "角色替换参考图").mkdir(parents=True)
         # 造两段：001 需生成（角色 甲），002 用原片
         for sid in ("001", "002"):
-            (root / "补齐生成用" / f"{sid} 24.mp4").write_bytes(b"")
-        (root / "替换用参考图" / "甲.png").write_bytes(b"")
+            (root / "分段生成用" / f"{sid} 24.mp4").write_bytes(b"")
+        (root / "角色替换参考图" / "甲.png").write_bytes(b"")
         cfg = {
             "schema": "replica/1", "title": "st", "fps": 24, "audio_offset": 0,
             "segments": [
                 {"id": "001", "frames": 24, "padded_frames": 39, "role": "甲",
-                 "source": "补齐生成用/001 24.mp4", "split": False},
+                 "source": "分段生成用/001 24.mp4", "split": False},
                 {"id": "002", "frames": 24, "padded_frames": 39, "role": "",
-                 "source": "补齐生成用/002 24.mp4", "split": False},
+                 "source": "分段生成用/002 24.mp4", "split": False},
             ],
             "backend": {}, "output": {},
         }
@@ -303,15 +296,24 @@ def selftest():
         # 用例 1：骨架结构完整且语义处留 TODO
         seg = cfg["segments"][0]
         sk = skeleton_text(cfg, seg, ["甲"])
-        for key, _ in SECTIONS:
-            assert f"{key}:" in sk, f"骨架缺段 {key}"
-        # 顺序必须与 SECTIONS 一致
-        pos = [sk.index(f"{k}:") for k, _ in SECTIONS]
-        assert pos == sorted(pos), "骨架段序不对"
+        # 角色卡句：必须带四视图角色卡标记 + 外观锚点槽
+        assert ROLE_CARD_MARK_FOR_TEST in sk, "骨架缺角色卡句"
+        assert "——" in sk, "角色卡句应留外观锚点槽（—— 之后写锚点）"
+        # 替换句：逐图一句
+        assert sk.count(REPLACE_TPL_PREFIX) == 1, "骨架缺替换句"
+        assert AUDIO_LINE_FOR_TEST in sk, "骨架缺音频句"
         assert "TODO" in sk, "语义处应留 TODO"
-        assert "<Subject 1>" in sk and "<Picture 1>" in sk, "应含角色绑定占位"
+        assert "<Picture 1>" in sk, "应含角色绑定占位"
         # 骨架不得出现角色名——否则 rc_check 的 R05 会在填充前先报假错
         assert "甲" not in sk, "骨架里出现了角色名，会触发 R05 误报"
+        # 骨架不得残留英文六段结构（契约已废弃）
+        for dead in ("subject_definitions:", "retention_analysis:",
+                     "non_diegetic_music:"):
+            assert dead not in sk, f"骨架残留已废弃段 {dead}"
+        # 双角色段的替换句应为两句
+        sk_dual = skeleton_text(cfg, seg, ["甲", "乙"])
+        assert sk_dual.count(REPLACE_TPL_PREFIX) == 2, "双角色应有两条替换句"
+        assert sk_dual.count(ROLE_CARD_MARK_FOR_TEST) == 2, "双角色应有两份角色卡"
         # 用例 2：无角色段明确写出不需要生成，而不是静默产出空壳
         sk2 = skeleton_text(cfg, cfg["segments"][1], [])
         assert "不需要生成" in sk2, "无角色段应写明用原片"
@@ -325,7 +327,8 @@ def selftest():
         rc = run(argparse.Namespace(root=str(root), batch_size=5, only=None,
                                     force=False, dry_run=True))
         assert rc == 2, f"缺参考图应返回 2，实得 {rc}"
-        print("selftest PASS（骨架六段齐+段序 / TODO 占位 / 无角色段说明 / 缺参考图拦截）")
+        print("selftest PASS（中文单段骨架：角色卡句+锚点槽 / 替换句逐图一句 / "
+              "音频句 / TODO 占位 / 无英文六段残留 / 无角色段说明 / 缺参考图拦截）")
         return 0
     finally:
         import shutil
@@ -339,6 +342,8 @@ def main():
     ap.add_argument("--batch-size", type=int, default=DEFAULT_BATCH, help="每批段数")
     ap.add_argument("--only", nargs="+", help="只处理这些段号")
     ap.add_argument("--force", action="store_true", help="覆盖已存在的提示词")
+    ap.add_argument("--all-segments", action="store_true",
+                    help="给全部段建骨架（含用原片的段）；rc_init 建包后自动带此参数")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()

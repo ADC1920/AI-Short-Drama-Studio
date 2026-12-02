@@ -28,6 +28,11 @@ SEG_DIGITS = 3         # 段号位数（001…）
 # 新项目请在 role 里用逗号分隔角色名。
 LEGACY_PAIR_ROLES = {"一号二号": ["一号", "二号"]}
 
+# 场景重绘标记：该段要生成，但画面里没有人。用于「全片统一走模型生成、
+# 统一画质与帧率」的场景（黑场、纯空镜、无人建筑镜头）。写进 role 字段，
+# 与角色名互斥——不要把它和角色名写在同一个 role 里。
+SCENE_ROLE = "__scene__"
+
 
 class ConfigError(Exception):
     """配置缺失或自相矛盾。调用方转成 exit 2 并说明哪一项。"""
@@ -102,10 +107,15 @@ def roles_of(cfg):
     支持三种写法：
       "甲,乙" / "甲/乙"      → 两个角色（推荐，角色名里不要带分隔符）
       "一号二号"             → 兼容老复刻包的固定写法，拆成 一号 + 二号
+      SCENE_ROLE             → 场景重绘：该段要生成，但画面里没有人，
+                               所以不绑定任何参考图、不做角色校验
     """
     out = {}
     for s in cfg["segments"]:
         role = (s.get("role") or "").strip()
+        if role == SCENE_ROLE:
+            out[s["id"]] = []
+            continue
         parts = [r.strip() for r in
                  role.replace("，", ",").replace("/", ",").split(",") if r.strip()]
         if len(parts) == 1 and parts[0] in LEGACY_PAIR_ROLES:
@@ -114,8 +124,21 @@ def roles_of(cfg):
     return out
 
 
+def is_scene_segment(cfg, seg_id):
+    """该段是否是「场景重绘」——要生成，但画面里没有人。
+
+    与 role 留空的区别：留空 = 直接用原片；场景重绘 = 仍交给模型生成，
+    只是为了全片画质/帧率统一，不绑定参考图。
+    """
+    for s in cfg["segments"]:
+        if s["id"] == seg_id:
+            return (s.get("role") or "").strip() == SCENE_ROLE
+    return False
+
+
 def needs_generation(cfg, seg_id):
-    return bool(roles_of(cfg).get(seg_id))
+    """该段是否需要提交生成：有角色 或 声明为场景重绘。"""
+    return bool(roles_of(cfg).get(seg_id)) or is_scene_segment(cfg, seg_id)
 
 
 def role_names(cfg):
@@ -130,12 +153,22 @@ def role_names(cfg):
 
 
 def dirs(root):
-    """项目目录约定。沿用老复刻包的目录名，老包可原地迁移。"""
+    """项目目录约定（复刻包内部结构）。
+
+    2026-12-01 改名：补齐生成用→分段生成用、替换用参考图→角色替换参考图。
+    老复刻包（--from-legacy）仍用原名，它的迁移路径在 rc_init.run_legacy 里单独认。
+
+    两套 txt 分工不同，不能混：
+      分段生成用/NNN.txt  源片中文描述（看片记录：逐秒写画面里有什么），给人读
+      提示词/NNN.txt      生成提示词（中文单段 · 分号串联，喂 H3 模型），给模型读
+    前者由 rc_init 出占位、agent 看片填；后者由 rc_plan 出骨架、agent 填。
+    """
     root = Path(root)
     return {
-        "src": root / "补齐生成用",      # 源片与简介
-        "prompt": root / "提示词",
-        "ref": root / "替换用参考图",
+        "src": root / "分段生成用",      # 段源片 + 源片中文描述 NNN.txt
+        "prompt": root / "提示词",       # 生成提示词（中文单段）
+        "ref": root / "角色替换参考图",
+        "refprompt": root / "参考图提示词",   # 角色四视图提示词
         "out": root / "完成分段",
         "compare": root / "完成分段" / "对比",
         "final": root / "完成分段" / "最终组装",
@@ -254,7 +287,19 @@ def selftest():
             ' "fps": 24, "audio_offset": 0}', encoding="utf-8")
         cfg = load_config(root)
         assert not needs_generation(cfg, "001"), "空角色段不应要求生成"
-    print("selftest PASS（帧数补齐 12 例 + 边界报错 + 档位判定 + 配置校验 + 角色解析）")
+        # 场景重绘：要生成，但没有任何角色（不绑参考图、不做角色校验）
+        (root / "replica.json").write_text(
+            '{"segments": [{"id": "001", "frames": 39, "role": "__scene__"}],'
+            ' "fps": 24, "audio_offset": 0}', encoding="utf-8")
+        cfg = load_config(root)
+        assert needs_generation(cfg, "001"), "场景段应要求生成"
+        assert roles_of(cfg)["001"] == [], "场景段不应有角色"
+        assert is_scene_segment(cfg, "001"), "场景段标记应被识别"
+        assert not is_scene_segment(cfg, "002"), "不存在的段不应误判为场景段"
+        # 场景段不参与角色名汇总——它没有参考图
+        assert role_names(cfg) == [], role_names(cfg)
+    print("selftest PASS（帧数补齐 12 例 + 边界报错 + 档位判定 + 配置校验 + "
+          "角色解析 + 场景重绘）")
     return 0
 
 

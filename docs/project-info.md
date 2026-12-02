@@ -26,7 +26,7 @@
 | 短端口播机检 | `scripts/short_plan.py` | 口播字数区间、单镜≥1.5s、时间轴断档、钩子小节、发布包三件、`--target` 预算反推 |
 | 分镜智能体（08 段技法A） | `references/agent-prompt.md` | 系统提示词、镜号、时长、转场、声音设计、尾帧接力 |
 | 宫格分镜（08 段技法B） | `references/grid-storyboard.md` | 4/6/9/25 宫格、分镜JSON、直生15s、拼图 |
-| 人脸审核规避（06 段技法） | `references/face-workarounds.md` | 墨镜遮挡、网格遮挡、无五官三视图、服装+头部、风格转绘 |
+| 人脸审核规避（06 段技法） | `references/face-workarounds.md` | 墨镜遮挡、网格遮挡、无五官四视图、服装+头部、风格转绘 |
 | 素材一致性工艺 | `references/asset-workflow.md` | 人物锚点法、ref红线、候选图选择、重构图、首帧四要素 |
 | 分镜图工艺 | `references/frame-industrial.md` | 三层分离、8段式、4模选档、并发限流、非人形偏置 |
 | 提示词进阶 | `references/prompt-craft.md` | 三作用域、末态法则、多素材绑定、否定失效、实测档案 |
@@ -69,3 +69,5 @@
 | 审查记录机检 | `scripts/review_check.py` | 结论自洽、每条有证据、PROVISIONAL 写明缺口、空壳检测 |
 | 原著结构索引 | `scripts/novel_index.py` | 章节切分、情节点 quote+offset 回查、分集区间、创作词黑名单 |
 | 原著改编职责 | `references/novel-adaptation.md` | 与 onlyshot-drama 切分、能做什么/不能做什么、验收要点 |
+| 人物替换提示词 | **全局技能** `h3-ref2va-subject-replace`（`~/.agents/skills/`，非本仓发布物） | Ref2VA、换人/换背景、中文单段分号串联、加载位≠上传位、映射先确认、场景锚点 5~8 项、群众演员默认保留；**全项目唯一写手**，英文六段已废弃（2026-12-02） |
+| 视频复刻流水线 | `tools/rc_*.py` + `tools/workflows/` | rc_init/plan/check/submit/assemble、22+17n 帧档、中文单段提示词、本地 ComfyUI 后端、四视图模板 |

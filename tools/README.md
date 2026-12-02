@@ -55,8 +55,8 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 | 脚本 | 段 | 做什么 |
 |---|---|---|
 | `rc_init.py` | 01 建项目 | 任意视频自动切段、算 H3 帧数档位、建目录骨架、写 `replica.json` |
-| `rc_plan.py` | 02 出任务单 | 按段抽首/中/尾三帧、写六段提示词骨架、分批交 agent 填写 |
-| `rc_check.py` | 03 机检 | 六段结构/占位残留/角色绑定/禁用串/外貌特征，`errors 0` 才放行 |
+| `rc_plan.py` | 02 出任务单 | 按段抽首/中/尾三帧、写中文单段提示词骨架、分批交 agent 填写 |
+| `rc_check.py` | 03 机检 | 角色卡句/外观锚点 5~11 项/替换句/编号/禁用串/复述视觉内容，`errors 0` 才放行 |
 | `rc_submit.py` | 04 提交 | 四后端统一调度：RunningHub / 晨羽 / ZZAI / 本地 ComfyUI |
 | `rc_assemble.py` | 05 组装 | 裁补帧尾巴 → 统一尺寸 → 拼接 → 重计时 → 换原音轨 → 出对比片 |
 | `rc_common.py` | 底座 | 配置加载、帧数补齐规则、路径解析 |
@@ -68,10 +68,23 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 |---|---|
 | `workflows/` | 两个实测可用的 ComfyUI 工作流（视频替换 / 图生视频）+ 本地后端配置样例 + 来源与授权说明 |
 | `workflows/replica.local.example.json` | 两份可直接复制的 `local` 后端配置 |
+| `人物四视图提示词.txt` | 建包时复制进 `角色替换参考图/` 的四视图生图模板 |
+
+**`提示词/NNN.txt` 的写法以 h3-ref2va-subject-replace 技能为准**（中文单段 · 分号串联）：
+
+- 技能落点：全局技能根 `~/.agents/skills/h3-ref2va-subject-replace`，定版格式见其 `references/format-spec.md`
+- 骨架由 `rc_plan.py` 生成，四段结构：角色卡句 → 替换句 → 叠加层句 → 音频句，全篇用分号串联
+- 角色卡句：`<Picture N> 是同一个角色的正面、侧面、背面三个全身视角和一处头部特写并排的四视图角色卡，角色卡不作为画面内容，只做参考使用，角色卡——{5~11 项外观锚点}`
+- 替换句：`用 <Picture N> 替换参考视频里那个{源片角色可辨识特征}`，每个角色一句
+- 音频句固定 `音频整轨 1:1 保留`；有背景参考图时另加 5~8 项场景锚点 + 机位跟随句
+
+**两条硬规则**（`rc_check` 会拦）：外观锚点必须 5~11 项，每项「名词 + 主色」；分辨率/帧率/时长/帧数/时间戳/否定句一律不写，模型看得到 `<Video 1>` 本身。
+
+> **已废弃**：早期英文六段格式（`subject_definitions` → `summary` → … → `non_diegetic_music`）自 2026-12-02 起不再接受，`rc_check` 会把六段稿判为缺角色卡句并打回。同一批素材只保留一条写提示词的路。
 
 ```bash
 python tools/rc_init.py <视频>                  # 建项目：切段 + 骨架
-# 填 replica.json 的 segments[].role（谁出镜），把参考图放进 替换用参考图/
+# 填 replica.json 的 segments[].role（谁出镜），把参考图放进 角色替换参考图/
 python tools/rc_plan.py <项目>                  # 出任务单与提示词骨架
 # agent 看证据帧填 提示词/NNN.txt
 python tools/rc_check.py <项目>                 # 必须 errors 0

@@ -3,7 +3,7 @@ name: ai-short-drama-studio
 description: "AI 短剧与短视频工作室（双形态·十段弹性路由）：概念→角色→世界观→分场→剧本融合→资产→表演→分镜提示词→出片→后期发布，每段可单独进入也可顺序推进，上游改动只标下游过期。用于 AI 短剧、漫剧、动态漫、竖屏微短剧、60 秒内短视频、口播脚本、开场钩子、发布文案与标签；提到即梦短剧工作室、Seedance、DreamScript、Anycook、DreamShot、宫格分镜、@素材引用、素材锚点、角色设定卡、画风三层、光影三件套、运镜三参数、多集项目、连续性台账、段缝衔接、转场、视频延长、配音/TTS、人脸审核、审核敏感词、否定约束失效、分镜提示词、关键帧、三层工艺分离、多人戏调度、场景首现、视觉验收、分镜 JSON 校验、参考视频对标、时长预算、字幕封面参数、调色、完播率时使用；出现人脸漂移、角色跨集不像、画风漂移、运镜执行不出、拼接跳帧、口播超时长等故障排障时也用；用户说「只做分镜」「只写提示词」「以我上传的剧本为准」「回到第 8 场改一下」这类单段入口同样适用。AI short-drama and short-video studio (dual form, ten-stage elastic routing): stage-level entry points, artifact-driven progress, layered rework backflow, spoken-word duration budget, hook taxonomy, publish package, Seedance storyboard prompts, grid storyboard JSON, camera grammar, art-style layers, character sheets, performance craft, action previs, publish diagnostics."
 license: MIT
 metadata:
-  version: 3.1.0
+  version: 3.2.0
 ---
 
 # AI 短剧/短视频工作室（十段弹性路由 · Seedance 出片）
@@ -208,7 +208,7 @@ metadata:
 - **角色走锚点法**：先定正面全身锚点，其余视角/表情只参考锚点衍生；ref 数量有红线（见 `references/asset-workflow.md`）。锚点出图前先填设定卡七段（基础档案/外貌/标志性元素/三套服装/语言风格/关系网络/出场弧），字段要求与跨镜审查方法见 `references/character-design.md`。
 - **画风先定三层再出第一张图**：线条、上色、色板各写一句，只写「韩漫风」这类名字跨镜必漂（见 `references/visual-lexicon.md`）。
 - **场景走场景板**：`S-*` + Location + state（如 `S-01@day-crowd`），分镜只引用场景 ID 与锁定句，不重描外观（见 `references/scene-plates.md`）。
-- **被审核拦截**：墨镜遮挡 / 网格遮挡 / 无五官三视图 / 服装+头部组合 / 风格转绘，五种规避法见 `references/face-workarounds.md`。
+- **被审核拦截**：墨镜遮挡 / 网格遮挡 / 无五官四视图 / 服装+头部组合 / 风格转绘，五种规避法见 `references/face-workarounds.md`。
 - **文件名即引用名**：`03_assets/顾寒.png` 对应提示词里的 `@顾寒`，大小写也必须一致。
 
 **门禁**：`python scripts/check_refs.py <项目>` 无断链引用。
@@ -338,7 +338,7 @@ metadata:
 
 | 症状 | 首修 |
 |---|---|
-| 人脸中途漂移/换脸 | 加一张正脸特写参考图并 @引用，提示词加"角色面容全程与参考图一致"；三视图素材若被读成多人，改用单视角正脸图 + 服装图组合（见 `references/face-workarounds.md` 方法 4） |
+| 人脸中途漂移/换脸 | 加一张正脸特写参考图并 @引用，提示词加"角色面容全程与参考图一致"；四视图素材若被读成多人，改用单视角正脸图 + 服装图组合（见 `references/face-workarounds.md` 方法 4） |
 | 同一角色出现两个 | 每次提及都带 @角色名；提示词加"无重复人物，每个角色仅出现一次" |
 | 冒出没要过的字幕/文字 | 提示词加"画面中不出现任何文字与字幕"；横构图比竖构图更稳 |
 | 冒出水印/标志 | 提示词加"不生成任何水印与标志"；成图上的水印用去水印工具处理 |

@@ -856,6 +856,19 @@ class LocalComfy:
         api = dict(self.to_api())          # 浅拷贝：每次提交改的是自己这层
         api = self.check_node_types(api)   # 缺节点先替/先报，别等 ComfyUI 回 400
         api = self.fix_enum_values(api)    # 模型文件名前缀漂移
+        # 节点参数覆盖：backend.node_values = {"节点号": {"输入名": 值}}。
+        # 用于改工作流里写死的数值（分辨率倍率、采样步数、CFG 等）——这些
+        # 不在 rc_submit 的常规注入范围里，但不改就得不到想要的画质。
+        # 值必须与节点签名里的类型一致；写错会在 ComfyUI 侧报 400，这里不猜。
+        node_values = (self.cfg.get("backend") or {}).get("node_values") or {}
+        for nid, kv in node_values.items():
+            if str(nid) not in api:
+                raise BackendError(
+                    f"backend.node_values 指向的节点 {nid} 不存在于工作流")
+            for k, v in kv.items():
+                api[str(nid)]["inputs"][k] = v
+            print(f"[local] 覆盖节点 {nid}：" +
+                  ", ".join(f"{k}={v}" for k, v in kv.items()), flush=True)
         # 提示词与帧数的输入名因节点类型而异，按节点实际签名取，不写死
         n_prompt = self.find_node(api, "prompt", seg["id"])
         pfield = self._value_field(api[n_prompt])
@@ -1014,8 +1027,16 @@ def given_up(state, seg_id, max_attempts):
 
 
 def is_done(state, seg_id):
+    """该段是否已成功且产物仍在磁盘上。
+
+    只信 state 里的 status 是不够的：文件可能被手工删掉、被组装脚本清理、
+    或下载时被归档走。那样状态仍是 SUCCESS，submit --all 会跳过它，
+    成片里就静默缺一段。所以必须以「file 字段非空 且 文件真实存在」为准。
+    """
     t = state["tasks"].get(seg_id) or {}
-    return t.get("status") in SUCCESS_STATES and bool(t.get("file"))
+    f = t.get("file")
+    return (t.get("status") in SUCCESS_STATES and bool(f)
+            and Path(f).is_file() and Path(f).stat().st_size > 0)
 
 
 def needs_submit(state, seg_id, max_attempts):
@@ -1024,6 +1045,10 @@ def needs_submit(state, seg_id, max_attempts):
         return True
     if is_done(state, seg_id):
         return False
+    # 状态记着 SUCCESS 但产物不见了（被手工删、被归档、下载中断），
+    # 说明这一段实际上没有可用文件，必须重新提交。
+    if t.get("status") in SUCCESS_STATES:
+        return True
     if given_up(state, seg_id, max_attempts):
         return False
     return t.get("status") in FAILED_STATES
@@ -1259,8 +1284,16 @@ def selftest():
         # 用例 1：状态机——成功/失败/放弃/待提交四条路径互不串
         st = {"uploads": {}, "tasks": {}}
         assert needs_submit(st, "001", 3), "没记录应待提交"
-        st["tasks"]["001"] = {"status": "SUCCESS", "file": "x.mp4"}
+        # 成功必须同时满足「状态 SUCCESS」与「文件真实存在」：只记状态会漏检
+        # 被手工删掉/归档走的产物，导致 submit --all 静默跳过该段。
+        real = tmp / "001.mp4"
+        real.write_bytes(b"x")
+        st["tasks"]["001"] = {"status": "SUCCESS", "file": str(real)}
         assert is_done(st, "001") and not needs_submit(st, "001", 3)
+        # 文件不存在 → 不算完成，必须重新提交
+        st["tasks"]["001"] = {"status": "SUCCESS", "file": str(tmp / "gone.mp4")}
+        assert not is_done(st, "001"), "文件不存在不应算完成"
+        assert needs_submit(st, "001", 3), "文件缺失应重新提交"
         st["tasks"]["002"] = {"status": "FAILED", "attempts": 1}
         assert needs_submit(st, "002", 3), "失败未到上限应重试"
         st["tasks"]["003"] = {"status": "FAILED", "attempts": 3}
@@ -1274,13 +1307,13 @@ def selftest():
 
         # 用例 2：调度全流程——假后端跑完，状态与文件落地正确
         root = tmp / "proj"
-        (root / "补齐生成用").mkdir(parents=True)
+        (root / "分段生成用").mkdir(parents=True)
         (root / "提示词").mkdir()
-        (root / "替换用参考图").mkdir()
+        (root / "角色替换参考图").mkdir()
         for sid in ("001", "002"):
-            (root / "补齐生成用" / f"{sid} 24.mp4").write_bytes(b"x")
+            (root / "分段生成用" / f"{sid} 24.mp4").write_bytes(b"x")
             (root / "提示词" / f"{sid}.txt").write_text("p", encoding="utf-8")
-        (root / "替换用参考图" / "甲.png").write_bytes(b"i")
+        (root / "角色替换参考图" / "甲.png").write_bytes(b"i")
         cfg = {"schema": "replica/1", "title": "t", "fps": 24, "audio_offset": 0,
                "segments": [
                    {"id": "001", "frames": 24, "padded_frames": 39, "role": "甲"},
