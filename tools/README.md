@@ -66,8 +66,8 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 
 | 路径 | 内容 |
 |---|---|
-| `workflows/` | 两个实测可用的 ComfyUI 工作流（视频替换 / 图生视频）+ 本地后端配置样例 + 来源与授权说明 |
-| `workflows/replica.local.example.json` | 两份可直接复制的 `local` 后端配置 |
+| `workflows/` | 两个实测可用的 ComfyUI 工作流（视频换人 / 图生视频）+ 本地后端配置样例 + 依赖清单 |
+| `workflows/replica.local.example.json` | 三份可直接复制的 `local` 后端配置（含换人工作流的完整节点映射） |
 | `人物四视图提示词.txt` | 建包时复制进 `角色替换参考图/` 的四视图生图模板 |
 
 **`提示词/NNN.txt` 的写法以 h3-ref2va-subject-replace 技能为准**（中文单段 · 分号串联）：

@@ -70,4 +70,4 @@
 | 原著结构索引 | `scripts/novel_index.py` | 章节切分、情节点 quote+offset 回查、分集区间、创作词黑名单 |
 | 原著改编职责 | `references/novel-adaptation.md` | 与 onlyshot-drama 切分、能做什么/不能做什么、验收要点 |
 | 人物替换提示词 | **全局技能** `h3-ref2va-subject-replace`（`~/.agents/skills/`，非本仓发布物） | Ref2VA、换人/换背景、中文单段分号串联、加载位≠上传位、映射先确认、场景锚点 5~8 项、群众演员默认保留；**全项目唯一写手**，英文六段已废弃（2026-12-02） |
-| 视频复刻流水线 | `tools/rc_*.py` + `tools/workflows/` | rc_init/plan/check/submit/assemble、22+17n 帧档、中文单段提示词、本地 ComfyUI 后端、四视图模板 |
+| 视频复刻流水线 | `tools/rc_*.py` + `tools/workflows/` | rc_init/plan/check/submit/assemble、22+17n 帧档、中文单段提示词、本地 ComfyUI 后端、四视图模板；换人工作流 `h3-character-replace.json`（ref2va 双阶段采样，依赖 `ComfyUI-YCNodes-MiniMax-H3` 提供的 `H3SigmaRefiner`） |
