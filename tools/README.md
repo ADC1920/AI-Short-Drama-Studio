@@ -92,7 +92,7 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 ```json
 "backend": {
   "kind": "viggle",
-  "workflow": "C:/Users/ADC/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json"
+  "workflow": "~/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json"
 }
 ```
 

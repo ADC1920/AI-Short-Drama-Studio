@@ -26,7 +26,7 @@
     "backend": {
       "kind": "viggle",
       "endpoint": "http://127.0.0.1:8188",
-      "workflow": "C:/Users/ADC/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json",
+      "workflow": "~/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json",
       "concurrency": 1,
       "max_attempts": 1,
       "roles": {}

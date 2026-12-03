@@ -388,7 +388,10 @@ class LocalComfy:
         self.workflow = b.get("workflow")
         if not self.workflow:
             raise BackendError("local 需要 backend.workflow（工作流 json 路径）")
-        p = Path(self.workflow)
+        # 展开 ~ 与 $VAR：文档示例用 ~/.agents/... 这种可移植写法，
+        # 不展开的话 Path('~') 是字面目录，直接报「文件不存在」。
+        expanded = os.path.expandvars(os.path.expanduser(str(self.workflow)))
+        p = Path(expanded)
         self.wf_path = p if p.is_absolute() else Path(root) / p
         if not self.wf_path.is_file():
             raise BackendError(f"工作流文件不存在：{self.wf_path}")
