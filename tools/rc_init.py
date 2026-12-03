@@ -4,12 +4,25 @@
 与 rv_split 分工：rv_split 只输出镜头区间（给「反推」看），本脚本在其上
 补三件复刻必需的东西——按生成窗口切段的段表、H3 帧数档位、replica.json。
 
-切段策略（两条都执行）：
+切段策略（三条都执行）：
   1. 原生镜头边界（场景检测）优先，这是唯一「不是猜的」边界；
-  2. 超过 --max-frames 的镜头在内部均分，标 split=True 并且不当作切点。
+  2. 短于 --min-sec（默认 4 秒）的镜头向后合并到相邻段——4 秒下限是硬约束；
+  3. 超过 --max-frames 的镜头在内部均分，标 split=True 并且不当作切点；
+     若按 --max-frames 均分会让每段短于 4 秒，则放宽到 H3 硬上限 345 帧整段保留。
 
-为什么要有均分：H3 单段上限 362 帧（约 15 s @24fps），长镜头不切根本提交不了。
+帧率口径（两个量，绝不能混用）：
+  · 生成帧率 = replica.json 的 fps，默认 24（H3 工作流原生帧率），--fps 改它；
+  · 源片帧率 = 只记在 source.fps，用来判断要不要转中间片。
+  源片不是 24fps（含 VFR / 23.976）时先转 24fps 中间片再切段：高帧率源片
+  按源片帧率换算 4 秒会超 345 帧上限（120fps → 480 帧），按 24fps 只有 96 帧。
+  生成帧率超过 345/4 = 86.25fps 时数学上无解，直接报错早退。
+
+为什么要有均分：H3 单段上限 345 帧（约 14.4s @24fps），长镜头不切根本提交不了。
 均分是明确的取舍——报告里必须写出哪些段是均分的，不能让下游以为都是原生切点。
+
+为什么下限是 4 秒：实测一条 MV 有 120/214 段短于 22 帧，每段补到下限再在组装
+时裁回去，生成量翻倍、内容还是模型编的。4 秒是「一段里能装下一个完整动作」的
+经验下界；低于它的段在复刻里只有成本没有还原度。
 
 用法：
   python tools/rc_init.py <视频>                       # 建 <视频目录>/<视频名>复刻包/
@@ -48,48 +61,99 @@ import rv_common as C           # noqa: E402
 TAG = "rc_init"
 PROMPT_SHEET = "人物四视图提示词.txt"
 
+# 换人/复刻的主干工作流（viggle 一采）。建项目时写进 replica.json。
+# 技能不在时退化成空串，由 rc_submit 在提交前报明确的缺件，而不是在这里炸。
+VIGGLE_WORKFLOW = (Path.home() / ".agents/skills/viggle-first-pass-automation"
+                   / "assets/first-pass.api.json")
+DEFAULT_MAX_ATTEMPTS = 3
 
-def build_segments(shots, fps, max_frames, min_frames=RC.FRAME_BASE):
+
+def plan_split(frames, max_frames, min_frames):
+    """一段该切成几段，返回 (段数, 实际采用的上限)。
+
+    切分窗口是 [min_frames, max_frames]：每段不得低于 4 秒下限，也不宜超过
+    --max-frames。两个窗口打架时分两种情况：
+
+      · 上限能装下整段但切分会跌破下限（如 190 帧 / 上限 141 / 下限 96）：
+        切 2 段各 95 帧 = 3.96s，违规；所以整段保留，返回 1 段。
+        它的 7.92s 没超 H3 硬上限，可以提交。
+      · 上限偏小、整段装不下又切不动：放宽到 H3 硬上限再算一次。
+
+    返回的段数永远 >= 1，调用方按它均分即可。
+    """
+    for cap in (max_frames, RC.FRAME_MAX):
+        if cap < min_frames:
+            continue
+        n_lo = max(1, -(-frames // cap))        # 每段不超上限
+        n_hi = frames // min_frames             # 每段不低于下限
+        if n_lo <= n_hi:
+            return n_lo, cap
+    # 只有 min_frames > FRAME_MAX 才会走到这里（build_segments 已提前报错）
+    return max(1, -(-frames // RC.FRAME_MAX)), RC.FRAME_MAX
+
+
+def build_segments(shots, fps, max_frames, min_frames=None):
     """镜头区间 → 复刻段表。
 
-    两条边界都必须处理，只是方向相反：
-      · 太长的镜头按 --max-frames 均分（H3 单段上限）；
-      · 太短的镜头**向后合并**到相邻段（H3 单段下限 22 帧）。
+    三条边界都必须处理：
+      · 太短的镜头**向后合并**到相邻段（下限 4 秒，见 RC.MIN_SEG_SEC）。
         不合并的代价是实打实的：实测一条 MV 有 120/214 段短于 22 帧，
-        每段都要补到 22 帧再在组装时裁回去，生成量翻倍、内容还是编的。
-    合并后的段标 merged=True，边界不是原生切点，报告里必须写明。
+        每段都要补帧再在组装时裁回去，生成量翻倍、内容还是编的。
+      · 太长的镜头按 --max-frames 均分（H3 单段上限 345 帧）。
+      · 均分同样受 4 秒下限约束：宁可整段保留 6~8 秒，也不切出 3 秒的碎段。
+    合并/均分出来的段边界不是原生切点，报告里必须写明。
 
     返回 (segments, notes)。notes 逐条说明某段为什么被均分或合并。
     """
-    segments, notes = [], []
-    max_sec = max_frames / fps if fps else 0
+    if min_frames is None:
+        min_frames = RC.min_seg_frames(fps)
+    if min_frames > RC.FRAME_MAX:
+        raise ValueError(
+            f"{fps}fps 下 4 秒是 {min_frames} 帧，超过 H3 单段硬上限 "
+            f"{RC.FRAME_MAX} 帧——这个帧率做不出 4 秒段，请降低生成帧率")
+    notes = []
 
-    # 第一遍：按上限均分长镜头，得到候选段
+    def _emit(src, f0, f1, split=True, merged=False):
+        """按帧号整数切出一段：用帧号而不是秒，保证总和严格守恒。
+
+        秒换算回去取整会让相邻段边界各漂 1 帧，段长在 4 秒附近抖动，
+        会切出 3.99s 的段——下限就形同虚设。
+        """
+        st = src["start"] + f0 / fps
+        en = src["start"] + f1 / fps
+        return {"start": round(st, 3), "end": round(en, 3),
+                "frames": f1 - f0, "split": split, "merged": merged,
+                "from_shot": src["from_shot"], "sf": src["sf"] + f0,
+                "merged_shots": list(src["merged_shots"])}
+
+    # 第一遍：超过上限的镜头按上限均分，得到候选段
     raw = []
     for sh in shots:
-        dur = sh["end"] - sh["start"]
         frames = int(sh["end_frame"]) - int(sh["start_frame"])
         if frames < 1:
             continue
-        if not max_sec or dur <= max_sec * 1.01:
-            raw.append({"start": sh["start"], "end": sh["end"], "frames": frames,
-                        "split": bool(sh.get("split", False)), "from_shot": sh["id"],
-                        "sf": int(sh["start_frame"]), "merged_shots": [sh["id"]]})
+        base = {"start": sh["start"], "end": sh["end"], "frames": frames,
+                "split": bool(sh.get("split", False)), "from_shot": sh["id"],
+                "sf": int(sh["start_frame"]), "merged_shots": [sh["id"]]}
+        if frames <= max_frames:
+            raw.append(base)
             continue
-        n = int(-(-dur // max_sec))
-        step = dur / n
+        n, cap = plan_split(frames, max_frames, min_frames)
+        if n == 1:
+            notes.append(
+                f"{sh['id']}: {frames} 帧（{frames / fps:.2f}s）超过上限 "
+                f"{max_frames} 帧，但切开会跌破 {RC.MIN_SEG_SEC:g}s 下限，整段保留")
+            raw.append(base)
+            continue
         notes.append(
-            f"{sh['id']}: {dur:.3f}s / {frames} 帧超过单段上限 {max_frames} 帧，均分 {n} 段"
-            f"（边界非画面切点）")
+            f"{sh['id']}: {frames} 帧（{frames / fps:.2f}s）超过单段上限 "
+            f"{cap} 帧，均分 {n} 段（边界非画面切点）")
         for i in range(n):
-            st = sh["start"] + step * i
-            en = sh["end"] if i == n - 1 else sh["start"] + step * (i + 1)
-            sf = int(sh["start_frame"] + round((st - sh["start"]) * fps))
-            ef = int(sh["start_frame"] + round((en - sh["start"]) * fps))
-            raw.append({"start": round(st, 3), "end": round(en, 3),
-                        "frames": max(1, ef - sf), "split": True,
-                        "from_shot": sh["id"], "sf": sf,
-                        "merged_shots": [f"{sh['id']}.{i + 1}"]})
+            f0 = int(round(frames / n * i))
+            f1 = frames if i == n - 1 else int(round(frames / n * (i + 1)))
+            seg = _emit(base, f0, f1, split=True)
+            seg["merged_shots"] = [f"{sh['id']}.{i + 1}"]
+            raw.append(seg)
 
     # 第二遍：把短于 min_frames 的段合并到邻居
     # 策略：优先并入后一段（保持时间顺序连续）；末段则并入前一段。
@@ -104,7 +168,8 @@ def build_segments(shots, fps, max_frames, min_frames=RC.FRAME_BASE):
             nxt = raw[i + 1]
             merged_from = cur["merged_shots"] + nxt["merged_shots"]
             notes.append(
-                f"{cur['from_shot']}: {cur['frames']} 帧短于下限 {min_frames}，"
+                f"{cur['from_shot']}: {cur['frames']} 帧（{cur['frames'] / fps:.2f}s）"
+                f"短于 {RC.MIN_SEG_SEC:g}s 下限，"
                 f"并入后一段 {nxt['from_shot']}（{cur['frames']}+{nxt['frames']} 帧）")
             raw[i:i + 2] = [{
                 "start": cur["start"], "end": nxt["end"],
@@ -118,7 +183,8 @@ def build_segments(shots, fps, max_frames, min_frames=RC.FRAME_BASE):
             prev = raw[i - 1]
             merged_from = prev["merged_shots"] + cur["merged_shots"]
             notes.append(
-                f"{cur['from_shot']}: {cur['frames']} 帧短于下限 {min_frames}，"
+                f"{cur['from_shot']}: {cur['frames']} 帧（{cur['frames'] / fps:.2f}s）"
+                f"短于 {RC.MIN_SEG_SEC:g}s 下限，"
                 f"并入前一段 {prev['from_shot']}（{prev['frames']}+{cur['frames']} 帧）")
             raw[i - 1:i + 1] = [{
                 "start": prev["start"], "end": cur["end"],
@@ -129,26 +195,28 @@ def build_segments(shots, fps, max_frames, min_frames=RC.FRAME_BASE):
             }]
             i = max(0, i - 1)
 
-    # 第三遍：合并后可能又超上限，再按上限拆开
+    # 第三遍：合并出来的段可能又超上限，再按同一套下限规则拆开。
+    # 只处理第二遍合并产生的新段——第一遍的段（含刚判定「整段保留」的）
+    # 已经过一遍上下限判定，再判一次会在报告里重复点名同一段。
     final = []
     for s in raw:
-        if s["frames"] <= max_frames:
+        if not s.get("merged") or s["frames"] <= max_frames:
             final.append(s)
             continue
-        dur = s["end"] - s["start"]
-        n = int(-(-dur // max_sec)) if max_sec else 1
-        step = dur / n
+        n, cap = plan_split(s["frames"], max_frames, min_frames)
+        if n == 1:
+            notes.append(
+                f"{s['from_shot']}: 合并后 {s['frames']} 帧，切开会跌破 "
+                f"{RC.MIN_SEG_SEC:g}s 下限，整段保留")
+            final.append(dict(s, split=False, merged=True))
+            continue
         notes.append(
-            f"{s['from_shot']}: 合并后 {s['frames']} 帧超过上限 {max_frames}，再拆 {n} 段")
+            f"{s['from_shot']}: 合并后 {s['frames']} 帧超过上限 {cap}，再拆 {n} 段")
         for k in range(n):
-            st = s["start"] + step * k
-            en = s["end"] if k == n - 1 else s["start"] + step * (k + 1)
-            sf = s["sf"] + int(round((st - s["start"]) * fps))
-            ef = s["sf"] + int(round((en - s["start"]) * fps))
-            final.append({"start": round(st, 3), "end": round(en, 3),
-                          "frames": max(1, ef - sf), "split": True, "merged": True,
-                          "from_shot": s["from_shot"], "sf": sf,
-                          "merged_shots": s["merged_shots"]})
+            f0 = int(round(s["frames"] / n * k))
+            f1 = (s["frames"] if k == n - 1
+                  else int(round(s["frames"] / n * (k + 1))))
+            final.append(_emit(s, f0, f1, split=True, merged=True))
 
     for i, s in enumerate(final, 1):
         s["id"] = f"{i:0{RC.SEG_DIGITS}d}"
@@ -239,11 +307,13 @@ def write_table(src_dir, segments, dry_run):
         return p
     with open(p, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["段号", "起始秒", "结束秒", "原始帧数", "补齐帧数", "是否均分", "来源镜头"])
+        w.writerow(["段号", "起始秒", "结束秒", "原始帧数", "补齐帧数",
+                    "是否均分", "是否合并", "来源镜头"])
         for s in segments:
             w.writerow([s["id"], s["start"], s["end"], s["frames"],
                         RC.pad_frames(s["frames"]) if s["frames"] <= RC.FRAME_MAX else "",
-                        "是" if s["split"] else "否", s["from_shot"]])
+                        "是" if s["split"] else "否",
+                        "是" if s.get("merged") else "否", s["from_shot"]])
     return p
 
 
@@ -254,7 +324,7 @@ def write_frame_tables(src_dir, segments, cfg, dry_run):
     补齐后帧数.txt NNN.mp4 <提交生成帧数> <出镜角色>
 
     组装时「保留多少帧」和提交时「生成多少帧」是两个不同的数
-    （后者必须落在 22+17n 档位），分开列出来才能一眼核对。
+    （后者必须落在 5+17n 档位且 ≥90），分开列出来才能一眼核对。
     第三列角色为空 = 该段用原片，不生成。
     """
     p1 = src_dir / "原始帧数.txt"
@@ -310,10 +380,10 @@ def write_pack_readme(root, cfg, meta, split_n):
     segs = cfg["segments"]
     total = len(segs)
     split_ids = [s["id"] for s in segs if s["split"]]
+    merged_ids = [s["id"] for s in segs if s.get("merged")]
     src_name = Path(meta["path"]).name
     first, last = segs[0]["id"], segs[-1]["id"]
     total_frames = sum(s["frames"] for s in segs)
-    no_role = [s["id"] for s in segs if not s["split"]]
 
     lines = [
         f"# 复刻包说明 · {cfg['title']}",
@@ -327,15 +397,22 @@ def write_pack_readme(root, cfg, meta, split_n):
         f"（与源片总帧数一致）。",
         "",
     ]
+    if merged_ids:
+        lines.append(
+            f"- 其中 **{len(merged_ids)} 段是短镜头合并/受下限约束保留**："
+            f"切段下限 {cfg.get('min_seg_sec', RC.MIN_SEG_SEC):g}s，"
+            f"短于它的相邻镜头并入后一段（末段并入前一段）；按上限均分会跌破下限的"
+            f"镜头整段保留。这些段在 `replica.json` 标 `merged: true`，"
+            f"边界不是原生切点，`段表.csv` 有明细。")
     if split_n:
         lines += [
             f"- 其中 **{len(split_ids)} 段是长镜头均分**：边界不是画面切点，"
-            f"仅因单段上限 362 帧（约 15s@24fps）而切开。"
+            f"仅因单段上限 345 帧（约 14.4s@24fps）而切开。"
             f"均分段在 `replica.json` 标 `split: true`，明细见 `分段生成用/段表.csv`。",
             "- 其余段为原生镜头边界（场景检测切点）。",
         ]
     else:
-        lines.append("- 全部段为原生镜头边界（场景检测切点），没有均分段。")
+        lines.append("- 没有均分段；除上面列出的合并段外，都是原生镜头边界（场景检测切点）。")
     lines += [
         "- `role` 留空的段直接用原片、不生成（背景/黑场/无人物出镜的段）。",
         "",
@@ -406,7 +483,8 @@ def write_pack_readme(root, cfg, meta, split_n):
         "|---|---|",
         f"| `分段生成用/` | {first}–{last} 的源片（文件名带原始帧数）、"
         "同名 `NNN.txt` 中文看片记录、`原始帧数.txt`（组装时每段保留的帧数）、"
-        "`补齐后帧数.txt`（第三列出镜角色；空 = 用原片）、`段表.csv` |",
+        "`补齐后帧数.txt`（第三列出镜角色；空 = 用原片）、`段表.csv`"
+        "（含「是否均分」「是否合并」两列） |",
         "| `提示词/` | `NNN.txt` 中文单段生成提示词（需生成的段都要有） |",
         "| `角色替换参考图/` | 角色图（文件名即角色名）+ `人物四视图提示词.txt` 模板 |",
         "| `参考图提示词/` | 角色四视图提示词，一个角色一份；`说明.txt` 讲写法 |",
@@ -419,7 +497,21 @@ def write_pack_readme(root, cfg, meta, split_n):
         "",
         "## 帧数规则（硬约束，不是设计选择）",
         "",
-        "提交给生成模型的帧数必须落在 `22+17n`（22 / 39 / 56 / … / 362）。",
+        f"**每段不得短于 {cfg.get('min_seg_sec', RC.MIN_SEG_SEC):g} 秒**"
+        "（分段时长下限，`replica.json` 的 `min_seg_sec`）。"
+        "切段时短于它的相邻镜头已并入相邻段，按上限均分会跌破下限的镜头整段保留。"
+        "`rc_check` 的 R19 会逐段核对——不要手工把段改短。",
+        "",
+        f"**`fps` 是生成帧率 {cfg.get('fps', RC.GEN_FPS):g}，不是源片帧率**"
+        f"（源片真实帧率 {meta['fps']}，见 `source.fps`）。"
+        + ("源片帧率与生成帧率不同，建包时已自动转出"
+           f"`_源片{cfg.get('fps', RC.GEN_FPS):g}fps中间片.mp4` 再切段，"
+           "段源片本身就是生成帧率，不要再拿原片重切。"
+           if RC.needs_resample(meta["fps"], cfg.get("fps"), meta.get("vfr")) else
+           "两者一致，直接按源片切段。")
+        + "",
+        "",
+        "提交给生成模型的帧数必须落在 `5+17n` 且 ≥90（90 / 107 / 124 / … / 345）。",
         "",
         "每段两个帧数是不同的量：",
         "- `原始帧数.txt` 第二个数 = 成片里**保留**的帧数（裁掉补帧尾巴后）",
@@ -457,15 +549,25 @@ def write_pack_readme(root, cfg, meta, split_n):
     return p
 
 
-def make_config(segments, meta, args):
-    """生成 replica.json。角色留空 = 该段用原片，需要用户/agent 后填。"""
+def make_config(segments, meta, args, gen_fps=None):
+    """生成 replica.json。角色留空 = 该段用原片，需要用户/agent 后填。
+
+    `fps` 是**生成帧率**（rc_assemble 按它重计时、rc_check 按它换算秒数），
+    不是源片帧率。源片帧率另存 `source.fps`——两者混用是高帧率源片建包
+    失败与组装漂移的共同根因。
+    """
+    if gen_fps is None:
+        gen_fps = getattr(args, "fps", None) or RC.GEN_FPS
     return {
         "schema": "replica/1",
         "title": args.title or Path(meta["path"]).stem,
         "source": {"path": meta["path"], "sha256": meta["sha256"],
                    "duration": meta["duration"], "width": meta["width"],
                    "height": meta["height"], "fps": meta["fps"]},
-        "fps": args.fps or meta["fps"],
+        "fps": float(gen_fps),
+        # 分段时间口径：rc_check 据此机检每段不短于该秒数。老包接管不写这项，
+        # 校验自动跳过——老包本来就可能有大量短段，不能假装查过也不能硬拦。
+        "min_seg_sec": getattr(args, "min_sec", None) or RC.MIN_SEG_SEC,
         "audio_offset": args.audio_offset,
         "audio_source": "原片音轨.m4a",
         "segments": [
@@ -477,11 +579,14 @@ def make_config(segments, meta, args):
              "start": s["start"], "end": s["end"]}
             for s in segments
         ],
+        # 换人/复刻主干默认走 viggle 一采（技能内置工作流，本地 ComfyUI）。
+        # 用户要云端时用 rc_submit 的 cloud-config 或手改 kind 切走，但默认值
+        # 必须是新主干——否则新建的项目会静默跑旧路由。
         "backend": {
-            "kind": "runninghub",
-            "mode": "ai", "instance": "plus", "megapixels": "2",
-            "concurrency": 3, "max_attempts": 3,
-            "prompt_style": "r2va",
+            "kind": "viggle",
+            "endpoint": "http://127.0.0.1:8188",
+            "workflow": str(VIGGLE_WORKFLOW),
+            "concurrency": 1, "max_attempts": DEFAULT_MAX_ATTEMPTS,
             "roles": {},
         },
         "output": {
@@ -525,7 +630,7 @@ def ensure_dirs(root, dry_run):
         (root / ".gitignore").write_text(
             "# 复刻项目：素材与产物不入库\n"
             "分段生成用/*.mp4\n完成分段/**/*.mp4\n完成分段/**​/*.m4a\n"
-            "rc_state_*.json\n", encoding="utf-8")
+            "_源片*fps中间片.mp4\nrc_state_*.json\n", encoding="utf-8")
     return made
 
 
@@ -656,34 +761,112 @@ def run_legacy(args):
         print("dry-run：未写入 replica.json。")
         return 0
 
-    # 帧率：优先从第一段源片读，读不到用 24（老包全部按 24fps 生成）
-    fps = args.fps
-    if not fps:
-        try:
-            fps = C.video_meta(RC.seg_source_path(root, {"segments": segs}, segs[0]))["fps"]
-        except Exception:                    # noqa: BLE001
-            fps = 24.0
+    # 帧率：老包都是按 H3 原生帧率生成的，所以 fps 取生成帧率而非段源片帧率。
+    # 段源片本身的帧率只用来在下面提示哪些段短于下限。
+    fps = float(args.fps or RC.GEN_FPS)
+    seg_src_fps = None
+    try:
+        seg_src_fps = C.video_meta(
+            RC.seg_source_path(root, {"segments": segs}, segs[0]))["fps"]
+    except Exception:                        # noqa: BLE001
+        seg_src_fps = fps
+    if seg_src_fps and abs(seg_src_fps - fps) > RC.SRC_FPS_TOL:
+        print(f"[警告] 段源片是 {seg_src_fps}fps，配置按生成帧率 {fps:g}fps 记。"
+              f"若这些段确实按 {seg_src_fps}fps 生成，请用 --fps {seg_src_fps:g} 重跑")
     audio = src_dir / "原片音轨.m4a"
     cfg = {
         "schema": "replica/1",
         "title": args.title or root.name,
         "source": {"path": "", "sha256": "", "duration": 0.0,
-                   "width": 0, "height": 0, "fps": fps},
+                   "width": 0, "height": 0, "fps": seg_src_fps},
         "fps": fps,
         "audio_offset": args.audio_offset,
         "audio_source": (audio.name if audio.is_file() else ""),
         "segments": segs,
-        "backend": {"kind": "runninghub", "mode": "ai", "instance": "plus",
-                    "megapixels": "2", "concurrency": 3, "max_attempts": 3,
-                    "apps": {"single": "", "dual": ""}, "roles": {}},
+        "backend": {"kind": "viggle", "endpoint": "http://127.0.0.1:8188",
+                    "workflow": str(VIGGLE_WORKFLOW),
+                    "concurrency": 1, "max_attempts": DEFAULT_MAX_ATTEMPTS,
+                    "roles": {}},
         "output": {"filename": "{title}_final.mp4", "crf": 10, "metadata": {}},
     }
     (root / "replica.json").write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"配置 → {root / 'replica.json'}（帧率 {fps}）")
+    # 老包不写 min_seg_sec：它本来就可能有大量短段，硬拦等于拒收整个包。
+    # 但要明说 R19 因此跳过，不能让人以为已经查过 4 秒下限。
+    short = [s["id"] for s in segs
+             if fps and s["frames"] / float(fps) < RC.MIN_SEG_SEC]
+    if short:
+        print(f"[提示] {len(short)} 段短于 {RC.MIN_SEG_SEC:g}s 下限"
+              f"（{', '.join(short[:10])}{' …' if len(short) > 10 else ''}），"
+              f"老包原样保留。本次未写 min_seg_sec，rc_check 的 R19 会跳过这项检查；"
+              f"要按新规则重切请对源片重跑 rc_init")
     print("下一步：核对 backend.apps 的应用 ID、按需改 role 名，"
           "再跑 tools/rc_check.py 或 tools/rc_submit.py")
     return 0
+
+
+def rescale_shots(shots, src_fps, gen_fps):
+    """把按源片帧率扫出的镜头区间按秒换算到生成帧率。
+
+    只在 dry-run 用得到：非干跑已经拿中间片重新扫过，帧号本来就是生成帧率。
+    干跑不写盘，但报告里的帧数必须与正式跑一致，否则 dry-run 看着合规、
+    实跑超上限——探针和产物的判据必须是同一套。
+
+    切点按秒守恒（shot 的 start/end 是秒），帧号按生成帧率重算。
+    """
+    if abs(float(src_fps) - float(gen_fps)) < 1e-9:
+        return shots
+    out = []
+    for sh in shots:
+        sf = int(round(sh["start"] * gen_fps))
+        ef = int(round(sh["end"] * gen_fps))
+        out.append({"id": sh["id"], "start": sh["start"], "end": sh["end"],
+                    "dur": sh["end"] - sh["start"],
+                    "start_frame": sf, "end_frame": ef,
+                    "split": sh.get("split", False)})
+    return out
+
+
+def ensure_gen_fps_source(src, meta, gen_fps, work_dir):
+    """源片帧率与生成帧率不符时，转一条生成帧率的中间片再切段。
+
+    为什么必须转而不是「切完让工作流自己重采样」：H3 工作流的
+    VHS_LoadVideoFFmpeg.force_rate 写死 24，段源片进去会被二次重采样。
+    段表里的帧号是按源片帧率算的，帧率一变就与生成内容错位；更糟的是
+    4 秒下限按源片帧率换算（120fps → 480 帧），而工作流实际只有 96 帧，
+    判据和产物说的不是同一件事。
+
+    转换只重采样，不缩放、不重编码音频（音频由 extract_audio 另走原片）：
+      · 时长必须守恒（±1 帧），否则段表末端会越界；
+      · 中间片放包根，不在 分段生成用/ 里，避免被当成段源片扫进去。
+    """
+    if not RC.needs_resample(meta["fps"], gen_fps, meta.get("vfr")):
+        return src, None
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dest = work_dir / f"_源片{gen_fps:g}fps中间片.mp4"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+           "-vf", f"fps={gen_fps:g}", "-c:v", "libx264", "-crf", "12",
+           "-pix_fmt", "yuv420p", "-an", str(dest)]
+    r = C.run(cmd)
+    if r.returncode != 0:
+        raise RuntimeError(f"生成帧率中间片失败：{r.stderr.strip()[-400:]}")
+    # 时长守恒核对。期望帧数不能从容器 duration 算：容器时长取的是 format
+    # duration，音轨比视频长时它是音轨的长度（实测 12s 视频 + 15s 音轨报 15s），
+    # 算出来必然对不上。用视频流解码出的真实总帧数 ÷ 源片帧率才是视频时长。
+    src_frames = total_frames(src)
+    src_sec = src_frames / float(meta["fps"])
+    want = int(round(src_sec * float(gen_fps)))
+    got = total_frames(dest)
+    if abs(got - want) > 1:
+        raise RuntimeError(
+            f"中间片时长不守恒：源片视频流 {src_frames} 帧 = {src_sec:.3f}s，"
+            f"按 {gen_fps:g}fps 应得约 {want} 帧，实得 {got} 帧。"
+            f"源片可能是 VFR 或含损坏帧，请先用 ffmpeg -vf fps={gen_fps:g} "
+            f"手工转一条中间片核验")
+    note = (f"源片 {meta['fps']}fps → 生成帧率 {gen_fps:g}fps 中间片"
+            f"（{got} 帧 / {got / float(gen_fps):.3f}s）")
+    return dest, note
 
 
 def total_frames(src):
@@ -767,18 +950,66 @@ def run(args):
     if root is None:
         root = default_project_root(src)
         print(f"项目根 → {root}")
-    fps = args.fps or meta["fps"]
-    if not fps:
-        print("[错误] 读不到帧率，请用 --fps 指定")
+
+    # 生成帧率与源片帧率是两个量，不能混用（混用是高帧率源片建包失败的根因）：
+    #   · 源片帧率决定「按什么时间轴切」——不能直接用，高帧率下 4 秒会超 345 帧；
+    #   · 生成帧率决定「按什么档位提交」——H3 工作流写死 24，默认也取 24。
+    # 源片帧率不符时先转一条生成帧率的中间片，段表与产物才说同一件事。
+    gen_fps = float(args.fps or RC.GEN_FPS)
+    src_fps = float(meta["fps"] or 0)
+    if gen_fps <= 0:
+        print(f"[错误] 生成帧率必须为正，实得 {gen_fps}")
         return 2
+    min_sec = getattr(args, "min_sec", RC.MIN_SEG_SEC) or RC.MIN_SEG_SEC
+    if min_sec < RC.MIN_SEG_SEC:
+        print(f"[错误] --min-sec {min_sec:g} 低于硬下限 {RC.MIN_SEG_SEC:g}s，"
+              f"不允许调低；请去掉该参数或调高")
+        return 2
+    max_fps = RC.max_gen_fps()
+    if gen_fps > max_fps + 1e-9:
+        print(f"[错误] 生成帧率 {gen_fps:g}fps 不可能合规："
+              f"{min_sec:g}s × {gen_fps:g}fps = "
+              f"{int(RC.min_seg_frames(gen_fps, min_sec))} 帧，"
+              f"超过 H3 单段硬上限 {RC.FRAME_MAX} 帧。"
+              f"生成帧率最高取 {max_fps:.2f}fps（默认 {RC.GEN_FPS}）")
+        return 2
+    if abs(gen_fps - RC.GEN_FPS) > 1e-9:
+        print(f"[警告] 生成帧率 {gen_fps:g}fps 与 H3 工作流原生 {RC.GEN_FPS}fps 不同，"
+              f"工作流的 VHS_LoadVideoFFmpeg.force_rate 与 VHS_VideoCombine.frame_rate "
+              f"需同步改成 {gen_fps:g}，否则生成片会被二次重采样")
+
     max_frames = args.max_frames
     if not RC.is_valid_frames(RC.pad_frames(max_frames)) and max_frames > RC.FRAME_MAX:
         print(f"[错误] --max-frames 不能超过 {RC.FRAME_MAX}")
         return 2
 
-    shots, cut_diag = scan_cuts(src, max_frames, fps, args)
-    min_frames = max(1, getattr(args, "min_frames", RC.FRAME_BASE))
-    segments, notes = build_segments(shots, fps, max_frames, min_frames)
+    # 源片帧率不符 → 先转中间片，后续扫描/切段全用它。
+    # 顺序不能反：用 24fps 的参数去扫 120fps 源片会算出错误帧号。
+    # 干跑不写盘，改为扫源片后按秒换算帧号（报告帧数与正式跑一致）。
+    cut_src, scan_fps = src, src_fps
+    do_resample = RC.needs_resample(src_fps, gen_fps, meta.get("vfr"))
+    if do_resample:
+        if args.dry_run:
+            print(f"[提示] dry-run 估算：源片 {src_fps}fps 需先转 "
+                  f"{gen_fps:g}fps 中间片再切段（不写盘，帧号按秒换算）")
+        else:
+            try:
+                cut_src, resample_note = ensure_gen_fps_source(
+                    src, meta, gen_fps, root)
+            except RuntimeError as e:
+                print(f"[错误] {e}")
+                return 2
+            print(f"[提示] {resample_note}")
+            scan_fps = gen_fps          # 中间片本身就是生成帧率
+
+    shots, cut_diag = scan_cuts(cut_src, max_frames, scan_fps, args)
+    if scan_fps != gen_fps:
+        shots = rescale_shots(shots, scan_fps, gen_fps)
+    min_frames = RC.min_seg_frames(gen_fps, min_sec)
+    if max_frames < min_frames:
+        print(f"[警告] --max-frames {max_frames} 小于 {min_sec:g}s 下限 "
+              f"{min_frames} 帧，超过上限的段整段保留（不再均分）")
+    segments, notes = build_segments(shots, gen_fps, max_frames, min_frames)
     if not segments:
         print("[错误] 没有切出任何段")
         return 2
@@ -788,7 +1019,8 @@ def run(args):
         return 2
 
     print(f"源片: {meta['name']}  {meta['width']}x{meta['height']}  "
-          f"{meta['duration']:.3f}s  {fps}fps"
+          f"{meta['duration']:.3f}s  {src_fps}fps"
+          f"  → 生成 {gen_fps:g}fps"
           + ("  [VFR 源，时码为近似值]" if meta["vfr"] else ""))
     print(f"切分: {len(shots)} 镜 → {len(segments)} 段  "
           f"引擎 {cut_diag['engine']}"
@@ -809,7 +1041,8 @@ def run(args):
         return 0
 
     src_dir = RC.dirs(root)["src"]
-    cut_segments(src, segments, src_dir, dry_run=False, fps=fps)
+    cut_segments(cut_src, segments, src_dir, dry_run=False, fps=gen_fps)
+    # 音轨一律从原片抽：中间片是 -an 转出来的，没有音轨
     audio = root / "原片音轨.m4a"
     if meta["has_audio"]:
         extract_audio(src, audio, args.audio_offset, dry_run=False)
@@ -817,8 +1050,7 @@ def run(args):
     # 源片描述占位与段源片并排：这是看片记录（中文），不是生成提示词
     write_src_descriptions(segments, src_dir, dry_run=False)
 
-    cfg = make_config(segments, meta, args)
-    cfg["fps"] = fps
+    cfg = make_config(segments, meta, args, gen_fps)
     # 两张帧数表要在 cfg 之后写：补齐后帧数表第三列取自 config 的 role
     write_frame_tables(src_dir, segments, cfg, dry_run=False)
     (root / "replica.json").write_text(
@@ -878,54 +1110,99 @@ def selftest():
     import tempfile
     tmp = Path(tempfile.mkdtemp(prefix="rc_init_st_"))
     try:
-        # 用例 1：段表构造——短镜头不拆、长镜头均分、帧数正确
+        # 用例 1：段表构造——够长的镜头不拆、长镜头均分、每段不短于 4 秒
         fps = 24.0
+        minf = RC.min_seg_frames(fps)          # 24fps → 96 帧 = 4.0s
+        assert minf == 96, f"24fps 的 4s 下限应为 96 帧，实得 {minf}"
         shots = [
-            {"id": "S001", "start": 0.0, "end": 1.0, "dur": 1.0,
-             "start_frame": 0, "end_frame": 24, "split": False},
-            {"id": "S002", "start": 1.0, "end": 20.0, "dur": 19.0,
-             "start_frame": 24, "end_frame": 480, "split": False},
+            {"id": "S001", "start": 0.0, "end": 5.0, "dur": 5.0,
+             "start_frame": 0, "end_frame": 120, "split": False},
+            {"id": "S002", "start": 5.0, "end": 24.0, "dur": 19.0,
+             "start_frame": 120, "end_frame": 576, "split": False},
         ]
-        segs, notes = build_segments(shots, fps, max_frames=141, min_frames=22)
-        # 141 帧 @24fps = 5.875s；19s ÷ 5.875 = 3.23 → 向上取整 4 段，加首段共 5 段
+        segs, notes = build_segments(shots, fps, max_frames=141, min_frames=minf)
+        # 456 帧 ÷ 141 = 3.23 → 4 段（每段 114 帧 = 4.75s），加首段共 5 段
         assert len(segs) == 5, f"应为 1 + 4 段，实得 {len(segs)}"
-        assert segs[0]["frames"] == 24 and not segs[0]["split"]
+        assert segs[0]["frames"] == 120 and not segs[0]["split"]
         assert all(s["split"] for s in segs[1:]), "长镜头均分的段必须标 split"
-        assert sum(s["frames"] for s in segs) == 480, \
-            f"帧数总和应守恒 480，实得 {sum(s['frames'] for s in segs)}"
+        assert sum(s["frames"] for s in segs) == 576, \
+            f"帧数总和应守恒 576，实得 {sum(s['frames'] for s in segs)}"
         assert all(s["frames"] <= 141 for s in segs), "均分后仍超上限"
+        assert all(s["frames"] >= minf for s in segs), \
+            f"均分段不得短于 4s：{[s['frames'] for s in segs]}"
         assert any("均分" in n for n in notes)
 
-        # 用例 1b：碎段必须合并——这是实测 120/214 段短于 22 帧的回归用例。
-        # MV 快切素材里 9 帧（0.3s）镜头成片出现，不合并会让生成量翻倍
-        # （每段补到 22 帧再在组装时裁回 9 帧，内容还是模型编的）。
-        tiny = [{"id": f"S{i:03d}", "start": i * 0.3, "end": (i + 1) * 0.3,
-                 "dur": 0.3, "start_frame": i * 9, "end_frame": (i + 1) * 9,
+        # 用例 1b：4s 下限——3s 镜头必须并入后一段，再按上限切成两段 4s
+        short = [
+            {"id": "S001", "start": 0.0, "end": 3.0, "dur": 3.0,
+             "start_frame": 0, "end_frame": 72, "split": False},
+            {"id": "S002", "start": 3.0, "end": 8.0, "dur": 5.0,
+             "start_frame": 72, "end_frame": 192, "split": False},
+        ]
+        bsegs, bnotes = build_segments(short, fps, max_frames=141, min_frames=minf)
+        assert sum(s["frames"] for s in bsegs) == 192, "合并后帧数应守恒 192"
+        assert all(s["frames"] >= minf for s in bsegs), \
+            f"合并后不得有短于 4s 的段：{[s['frames'] for s in bsegs]}"
+        assert all(s["frames"] <= 141 for s in bsegs), \
+            f"合并后仍超上限：{[s['frames'] for s in bsegs]}"
+        assert any("短于 4s 下限" in n for n in bnotes), "notes 应写明 4s 下限"
+        # 3s 镜头单独成段是违规的——先并入再切，切点总数必须是 2 不是 3
+        assert len(bsegs) == 2, f"192 帧应切成 2 段，实得 {len(bsegs)}"
+
+        # 用例 1c：上限与下限打架时整段保留（190 帧切两段各 95 帧 = 3.96s 违规）
+        longish = [{"id": "S001", "start": 0.0, "end": 190 / fps, "dur": 190 / fps,
+                    "start_frame": 0, "end_frame": 190, "split": False}]
+        csegs, cnotes = build_segments(longish, fps, max_frames=141, min_frames=minf)
+        assert len(csegs) == 1 and csegs[0]["frames"] == 190, \
+            f"190 帧应整段保留，实得 {[(s['frames']) for s in csegs]}"
+        assert not csegs[0]["split"], "整段保留不是均分段"
+        assert any("整段保留" in n for n in cnotes), "notes 应写明整段保留"
+
+        # 用例 1d：碎段必须合并——这是实测 120/214 段短于下限的回归用例。
+        # 10 个 0.375s 镜头（90 帧）后接一个 6s 镜头，必须并到 234 帧再切两段。
+        tiny = [{"id": f"S{i:03d}", "start": i * 9 / fps, "end": (i + 1) * 9 / fps,
+                 "dur": 9 / fps, "start_frame": i * 9, "end_frame": (i + 1) * 9,
                  "split": False} for i in range(10)]
-        msegs, mnotes = build_segments(tiny, fps, max_frames=141, min_frames=22)
-        assert sum(s["frames"] for s in msegs) == 90, \
-            f"合并后帧数应守恒 90，实得 {sum(s['frames'] for s in msegs)}"
-        # 22 帧下限：9×3=27 够，9×2=18 不够 → 每 3 个 9 帧镜头并成 27 帧
-        assert all(s["frames"] >= 22 for s in msegs), \
-            f"合并后不应有短于 22 帧的段：{[s['frames'] for s in msegs]}"
+        tiny.append({"id": "S099", "start": 90 / fps, "end": 234 / fps,
+                     "dur": 144 / fps, "start_frame": 90, "end_frame": 234,
+                     "split": False})
+        msegs, mnotes = build_segments(tiny, fps, max_frames=141, min_frames=minf)
+        assert sum(s["frames"] for s in msegs) == 234, \
+            f"合并后帧数应守恒 234，实得 {sum(s['frames'] for s in msegs)}"
+        assert all(s["frames"] >= minf for s in msegs), \
+            f"合并后不应有短于 4s 的段：{[s['frames'] for s in msegs]}"
+        assert len(msegs) == 2, f"234 帧应切成 2 段，实得 {len(msegs)}"
         assert all(s["merged"] for s in msegs), "合并出来的段必须标 merged"
         assert any("并入" in n for n in mnotes), "notes 应写明合并动作"
         # 合并不能改变总时长
-        assert abs(sum(s["end"] - s["start"] for s in msegs) - 3.0) < 1e-6, \
-            "合并后总时长应守恒 3.0s"
+        assert abs(sum(s["end"] - s["start"] for s in msegs) - 234 / fps) < 1e-6, \
+            "合并后总时长应守恒 234 帧"
 
-        # 用例 1c：整片只有一段且短于下限时不能死循环
-        one = [{"id": "S001", "start": 0.0, "end": 0.2, "dur": 0.2,
+        # 用例 1e：整片本身短于 4s 时不能死循环，也不能凭空拉长
+        one = [{"id": "S001", "start": 0.0, "end": 5 / fps, "dur": 5 / fps,
                 "start_frame": 0, "end_frame": 5, "split": False}]
-        osegs, _ = build_segments(one, fps, max_frames=141, min_frames=22)
+        osegs, _ = build_segments(one, fps, max_frames=141, min_frames=minf)
         assert len(osegs) == 1 and osegs[0]["frames"] == 5, "单段时原样返回"
+
+        # 用例 1f：4s 下限超过 H3 单段硬上限时必须报错而不是静默出短段
+        # 120fps 的 4s = 480 帧 > 345，这个帧率做不出合规的 4 秒段
+        assert RC.min_seg_frames(120) == 480, RC.min_seg_frames(120)
+        try:
+            build_segments(one, fps=120.0, max_frames=141,
+                           min_frames=RC.min_seg_frames(120))
+        except ValueError as e:
+            assert "硬上限" in str(e), f"错误信息应说明硬上限：{e}"
+        else:
+            raise AssertionError("4s 下限超过 345 帧应抛 ValueError")
         # 用例 2：帧数补齐档位——所有段都落在 H3 档位上
         for s in segs:
             assert RC.is_valid_frames(RC.pad_frames(s["frames"]))
         # 用例 3：真实视频端到端——切段产物存在且帧数对得上
         vid = tmp / "t.mp4"
         # 夹具必须带音轨：无音轨时 extract_audio 整段跳过，测不到音轨落点。
-        make_test_video(vid, with_audio=True)
+        # 12 秒片 = 两个 6 秒镜头：短于 4 秒的下限会被合并，夹具必须够长才能
+        # 验到「多段」路径，否则测试会因为 4s 合并退化成单段而假绿。
+        make_test_video(vid, dur=12.0, with_audio=True)
         proj = tmp / "proj"
         rc = run(argparse.Namespace(
             video=str(vid), out=str(proj), fps=24.0, max_frames=141,
@@ -933,12 +1210,15 @@ def selftest():
         assert rc == 0, f"run 应返回 0，实得 {rc}"
         cfg = json.loads((proj / "replica.json").read_text(encoding="utf-8"))
         assert cfg["schema"] == "replica/1"
-        assert len(cfg["segments"]) >= 2, "两段拼接片至少切出 2 段"
+        assert len(cfg["segments"]) >= 2, "两个 6 秒镜头应切出 2 段"
         for s in cfg["segments"]:
             p = proj / s["source"]
             assert p.is_file(), f"缺源片 {p}"
             assert s["padded_frames"] >= s["frames"], "补齐帧数不应小于原始帧数"
             assert RC.is_valid_frames(s["padded_frames"]), "补齐帧数不在档位上"
+            # 硬规则：每段不得短于 4 秒（24fps 下 96 帧）
+            assert s["frames"] >= 96, \
+                f"{s['id']} 只有 {s['frames']} 帧（{s['frames'] / 24:.2f}s），短于 4s 下限"
             # 规则：切出的源片帧数必须与段表声明一致。
             # 秒级 trim 的浮点边界会少出 1–2 帧，实测 128 段里 13 段不符。
             got = int(C.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -964,7 +1244,18 @@ def selftest():
         # 规则：包内说明书必须有内容
         assert (proj / "复刻包说明.md").is_file(), "缺 复刻包说明.md"
         assert (proj / "复刻包说明.md").stat().st_size > 0, "复刻包说明.md 不应为空"
-        # 规则：两张帧数表——行数等于段数，补齐值落在 22+17n 档位，三列齐全
+        # 硬规则：说明书与 replica.json 都必须写明 4s 下限，否则使用者
+        # 不知道短段是违规的，手工改短再重跑也没人拦
+        readme = (proj / "复刻包说明.md").read_text(encoding="utf-8")
+        assert "不得短于 4 秒" in readme, "复刻包说明.md 应写明 4s 分段下限"
+        out_cfg = json.loads((proj / "replica.json").read_text(encoding="utf-8"))
+        assert out_cfg.get("min_seg_sec") == 4.0, \
+            f"replica.json 应写 min_seg_sec=4.0，实得 {out_cfg.get('min_seg_sec')}"
+        # 段表.csv 必须带「是否合并」列，否则分不清原生切点与下限合并
+        rows = (proj / "分段生成用" / "段表.csv").read_text(
+            encoding="utf-8").splitlines()
+        assert "是否合并" in rows[0], f"段表.csv 应含「是否合并」列：{rows[0]}"
+        # 规则：两张帧数表——行数等于段数，补齐值落在 5+17n 档位且 ≥90，三列齐全
         p1 = proj / "分段生成用" / "原始帧数.txt"
         p2 = proj / "分段生成用" / "补齐后帧数.txt"
         rows1 = [ln for ln in p1.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -996,6 +1287,56 @@ def selftest():
                             rc_plan.AUDIO_LINE_FOR_TEST):
                     assert sec in body, f"{pp.name} 缺中文单段结构：{sec}"
         assert RC.load_config(proj)["segments"][0]["role"] == "", "角色默认应为空"
+        # 规则：fps 字段必须是生成帧率，源片帧率只记在 source.fps（两者不可混用）
+        assert out_cfg["fps"] == 24.0, f"fps 应为生成帧率 24，实得 {out_cfg['fps']}"
+        assert out_cfg["source"]["fps"] == 24.0, "source.fps 应记源片帧率"
+        assert not (proj / "_源片24fps中间片.mp4").exists(), \
+            "源片本来就是 24fps，不应生成中间片"
+
+        # 用例 3b：120fps 源片——这是「高帧率源片任何切法都不合规」的回归用例。
+        # 直接按源片帧率换算 4 秒得 480 帧 > 345，必然失败；正确做法是先把源片
+        # 重采样到生成帧率 24，此时 4 秒只有 96 帧，完全合规。
+        vid120 = tmp / "hi.mp4"
+        make_test_video(vid120, dur=12.0, fps=120, with_audio=True)
+        proj120 = tmp / "proj120"
+        rc120 = run(argparse.Namespace(
+            video=str(vid120), out=str(proj120), fps=None, max_frames=141,
+            audio_offset=0.0, title="hi", reindex=False, dry_run=False))
+        assert rc120 == 0, f"120fps 源片应能建包，实得 exit {rc120}"
+        cfg120 = json.loads((proj120 / "replica.json").read_text(encoding="utf-8"))
+        assert cfg120["fps"] == 24.0, f"120fps 源片的生成帧率应为 24，实得 {cfg120['fps']}"
+        assert cfg120["source"]["fps"] == 120.0, \
+            f"source.fps 应保留源片真实帧率 120，实得 {cfg120['source']['fps']}"
+        mid = proj120 / "_源片24fps中间片.mp4"
+        assert mid.is_file(), "120fps 源片应生成 24fps 中间片"
+        # 中间片时长守恒：12s × 24fps = 288 帧
+        mid_frames = total_frames(mid)
+        assert abs(mid_frames - 288) <= 1, \
+            f"中间片应约 288 帧（12s×24fps），实得 {mid_frames}"
+        # 每段都必须满足 4s 下限与 345 帧上限——这正是原方案做不到的
+        for s in cfg120["segments"]:
+            sec = s["frames"] / cfg120["fps"]
+            assert sec >= 4.0 - 1e-9, \
+                f"{s['id']} 只有 {sec:.2f}s，短于 4s 下限"
+            assert s["frames"] <= RC.FRAME_MAX, \
+                f"{s['id']} {s['frames']} 帧超过 H3 单段硬上限"
+            assert s["padded_frames"] <= RC.FRAME_MAX, \
+                f"{s['id']} 补齐后 {s['padded_frames']} 帧超过硬上限"
+        # 段源片必须是从中间片切的 24fps，帧数对得上
+        for s in cfg120["segments"]:
+            p = proj120 / s["source"]
+            assert p.is_file(), f"缺段源片 {p}"
+            assert abs(C.video_meta(p)["fps"] - 24) < 0.01, \
+                f"{s['id']} 段源片应为 24fps，实得 {C.video_meta(p)['fps']}"
+
+        # 用例 3c：生成帧率调到数学上无解时必须早退报错（不是静默出短段）
+        assert run(argparse.Namespace(
+            video=str(vid120), out=str(tmp / "bad"), fps=120.0, max_frames=141,
+            audio_offset=0.0, title="bad", reindex=False, dry_run=False)) == 2, \
+            "--fps 120 应直接 exit 2（4s×120fps=480 帧 > 345）"
+        assert not (tmp / "bad").exists() or \
+            not (tmp / "bad" / "replica.json").exists(), \
+            "无解时不应写出任何配置"
         # 用例 4：--reindex 幂等且能刷新档位
         before = [s["padded_frames"] for s in cfg["segments"]]
         assert run(argparse.Namespace(
@@ -1004,7 +1345,9 @@ def selftest():
         after = [s["padded_frames"] for s in
                  json.loads((proj / "replica.json").read_text(encoding="utf-8"))["segments"]]
         assert before == after, f"reindex 应幂等：{before} != {after}"
-        print("selftest PASS（段表守恒+均分标记 / 档位校验 / 真实视频端到端 / reindex 幂等）")
+        print("selftest PASS（4s 下限：合并/上限冲突整段保留/守恒 / 120fps 源片"
+              "自动转 24fps 中间片 / 无解帧率早退 / 均分标记 / 档位校验 / "
+              "真实视频端到端 / reindex 幂等）")
         return 0
     finally:
         import shutil
@@ -1017,12 +1360,18 @@ def main():
         description="建复刻项目：任意视频 → 段表 + 目录骨架 + replica.json")
     ap.add_argument("video", nargs="?", help="源视频路径")
     ap.add_argument("--out", help="项目目录（默认当前目录）")
-    ap.add_argument("--fps", type=float, help="生成帧率（默认取源片）")
+    ap.add_argument("--fps", type=float, default=None,
+                    help=f"生成帧率（默认 {RC.GEN_FPS}，即 H3 工作流原生帧率）。"
+                         f"不是源片帧率——源片不是这个帧率时会自动转中间片。"
+                         f"可调到 {RC.max_gen_fps():.1f}fps 以下，超过则 4s 段必然"
+                         f"超出单段硬上限 {RC.FRAME_MAX} 帧")
     ap.add_argument("--max-frames", type=int, default=141,
-                    help="单段最大帧数（默认 141 = 22+17×7，约 5.9s@24fps）")
-    ap.add_argument("--min-frames", type=int, default=RC.FRAME_BASE,
-                    help=f"单段最小帧数（默认 {RC.FRAME_BASE} = H3 下限）。"
-                         "过短的相邻镜头会合并——不合并会让生成量翻倍")
+                    help="单段最大帧数（默认 141 = 5+17×8，约 5.9s@24fps）。"
+                         "按上限均分会跌破 4s 下限的镜头整段保留")
+    ap.add_argument("--min-sec", type=float, default=RC.MIN_SEG_SEC,
+                    help=f"单段最小秒数（默认 {RC.MIN_SEG_SEC:g}，不可调低）。"
+                         "更短的相邻镜头会合并——4s 是硬下限，低于它的段"
+                         "只有成本没有还原度；调高（如 6）可让节奏更缓")
     ap.add_argument("--audio-offset", type=float, default=0.0,
                     help="原片音轨裁掉的开头秒数（默认 0）")
     ap.add_argument("--title", help="项目标题（默认取视频文件名）")

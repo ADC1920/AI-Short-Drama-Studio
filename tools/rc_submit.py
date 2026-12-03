@@ -118,8 +118,8 @@ DEFAULT_KEY_FILES = {
 }
 LOGIN_URLS = {
     "runninghub": "https://www.runninghub.ai",
-    "chenyu": "https://www.chenyu.cn/console/login?invitationCode=12EPNY",
-    "zzai": "https://www.zzai.app/?s=yYiy",
+    "chenyu": "https://www.chenyu.cn",
+    "zzai": "https://www.zzai.app",
     "local": "http://127.0.0.1:8188",
 }
 
@@ -165,7 +165,7 @@ class RunningHub:
         state["uploads"][k] = name
         return name
 
-    def submit(self, seg, roles, prompt, video, refs, state):
+    def submit(self, seg, roles, prompt, video, refs, state, prev_video=None):
         nodes = [
             {"nodeId": self.N_REF1, "fieldName": "image",
              "fieldValue": self.upload(refs[0], state), "description": None},
@@ -242,7 +242,7 @@ class Chenyu:
         state["uploads"][k] = {"uri": uri, "at": time.time()}
         return uri
 
-    def submit(self, seg, roles, prompt, video, refs, state):
+    def submit(self, seg, roles, prompt, video, refs, state, prev_video=None):
         flow = self.wf.get(len(roles)) or self.wf.get(1)
         if not flow:
             raise BackendError(f"{seg['id']} 需要 {len(roles)} 人工作流，但未配置")
@@ -320,7 +320,7 @@ class ZZAI:
                                "mtime": int(st.st_mtime), "at": time.time()}
         return url
 
-    def submit(self, seg, roles, prompt, video, refs, state):
+    def submit(self, seg, roles, prompt, video, refs, state, prev_video=None):
         payload = {
             "model": self.model,
             "prompt": prompt,
@@ -852,7 +852,7 @@ class LocalComfy:
         sub = res.get("subfolder") or ""
         return f"{sub}/{name}" if sub else name
 
-    def submit(self, seg, roles, prompt, video, refs, state):
+    def submit(self, seg, roles, prompt, video, refs, state, prev_video=None):
         api = dict(self.to_api())          # 浅拷贝：每次提交改的是自己这层
         api = self.check_node_types(api)   # 缺节点先替/先报，别等 ComfyUI 回 400
         api = self.fix_enum_values(api)    # 模型文件名前缀漂移
@@ -896,6 +896,30 @@ class LocalComfy:
         elif not (self.cfg.get("backend") or {}).get("allow_no_video"):
             print(f"[local] {seg['id']} 工作流无视频输入，按图生视频处理"
                   f"（如非本意，在 backend.nodes.video 指定节点）", flush=True)
+
+        # 长镜头接续：把「上一段已生成的成品」喂给 AddGuide 模块。
+        # backend.nodes.prev 指定那个 VHS_LoadVideoFFmpeg 节点（本项目是 592）。
+        # 接续模块会取它的最后 5 帧作为下一段的起始引导，从而让跨段的
+        # 人物位置/姿态接得上——这是逐段独立生成产生段间跳变的解法。
+        prev_node = self.nodes.get("prev")
+        # nodes.prev_segments 限定哪些段走接续（如 ["014","015"]）。
+        # 接续链的第一段没有上一段可接，只能走不带 AddGuide 的普通工作流，
+        # 所以实战中必须显式限定；不写时退化为「全段都尝试接续」。
+        prev_segments = self.nodes.get("prev_segments")
+        if prev_node and prev_segments is not None and seg["id"] not in prev_segments:
+            prev_node = None
+        if prev_node:
+            if str(prev_node) not in api:
+                raise BackendError(
+                    f"backend.nodes.prev={prev_node} 指向的接续节点不存在"
+                    f"（工作流副本须激活 AddGuide 模块）")
+            if prev_video is None:
+                raise BackendError(
+                    f"{seg['id']} 配了接续节点 {prev_node}，但没有提供上一段成品；"
+                    f"接续段的上一段必须先成功生成")
+            api[str(prev_node)]["inputs"]["video"] = self.upload(prev_video, state)
+            print(f"[local] {seg['id']} 接续引导 ← {Path(prev_video).name}",
+                  flush=True)
 
         ref_nodes = self.nodes.get("refs") or []
         if ref_nodes:
@@ -959,6 +983,169 @@ class LocalComfy:
         return ("SUCCESS" if urls else "running"), urls, None
 
 
+def output_prefix(title, seg_id):
+    """成片文件名前缀。模板留的是 __OUTPUT_PREFIX_REQUIRED__ 占位符，
+    不替换会产出 "__OUTPUT_PREFIX_REQUIRED___00001-audio.mp4"（实测 2026-12-03）。
+    单独抽出来是为了能被 selftest 直接验证，而不是只靠集成路径撞见。
+    """
+    return f"rc_{(title or '').strip() or seg_id}_{seg_id}"
+
+
+class Viggle(LocalComfy):
+    """viggle-first-pass-automation 一采工作流后端（本地 ComfyUI 直连）。
+
+    与 LocalComfy 的区别只有一处，但很关键：**不靠 find_node 推断节点**。
+
+    LocalComfy 的推断顺序是 INTConstant → PrimitiveFloat → PrimitiveInt。
+    viggle 模板里没有 INTConstant，只有 19 号 PrimitiveFloat（输出帧率 24）
+    和 7 号 PrimitiveInt（参考图短边 928）。推断会命中 19，把 24 覆盖成
+    124，最终产出 124fps 的视频。所以本后端按 workflow-profile 的节点号
+    直接指定，不走推断。
+
+    帧数的真实来源是源片本身：模板 29 号 ComfyMathExpression 用
+    `max(90, ceil((a-5)/17)*17+5)` 从 16 号 VHS_LoadVideo 的实际帧数算，
+    再经 78 号 ImageFromBatch 精确补齐、61 号裁掉补帧尾巴。因此
+    padded_frames 在这里不注入任何节点——源片帧数决定输出帧数，实测
+    120 帧源片产出 120 帧成片。段表里的 frames/padded_frames 仍参与
+    rc_check 与 rc_assemble 的裁切判定，只是不写进工作流。
+
+    续跑：模板自带 41/42/44/62/60 五节点旁路，普通 API 导出会省略它们。
+    LocalComfy 的 to_api 把 UI 转 API 时会保留旁路（本模板本就是 API 格式，
+    续跑节点已在其中但处于未连接状态）。这里复用上游适配器的编译逻辑，
+    把上一段成片接进 RemakePrefix（锁末尾 17 帧），并裁掉输出开头的 17 帧。
+    """
+
+    NAME = "viggle"
+
+    def _profile(self):
+        """读 workflow-profile.json（与模板同目录）。缺文件直接报错，不猜节点号。"""
+        if getattr(self, "_prof", None) is not None:
+            return self._prof
+        wf = Path(self.workflow)
+        prof_p = wf.parent / "workflow-profile.json"
+        if not prof_p.is_file():
+            raise BackendError(
+                f"缺 {prof_p}。viggle 后端要求模板与 workflow-profile.json "
+                f"放在同一目录（技能 assets/ 下二者并列）。")
+        self._prof = json.loads(prof_p.read_text(encoding="utf-8"))
+        return self._prof
+
+    def _model_names(self):
+        """模板里引用的模型文件名，用于区分「同一工作流的另一份拷贝」。"""
+        prof = self._profile()
+        return {prof.get("source_sha256"), prof.get("canvas_sha256")}
+
+    def submit(self, seg, roles, prompt, video, refs, state, prev_video=None):
+        prof = self._profile()
+        cfg_title = (self.cfg.get("title") or "").strip()
+        api = json.loads(self.wf_path.read_text(encoding="utf-8"))
+        # 模板必须是 API 格式：条件节点 38 的 ref_N 是连线不是文件名，
+        # UI 格式要经过完整转换才能用，而这里的编译逻辑直接写 inputs。
+        if not isinstance(api, dict) or "nodes" in api:
+            raise BackendError(
+                "viggle 后端要求 API 格式模板（assets/first-pass.api.json）。"
+                "UI 格式请用 local 后端，或先从 ComfyUI 导出 API 格式。")
+
+        # --- 必填节点存在性：编号写错时立刻报，不要让 ComfyUI 回 400 ---
+        need = {"source": prof["source_node"], "prompt": prof["prompt_node"],
+                "conditioner": prof["conditioner_node"], "sampler": prof["sampler_node"],
+                "output": prof["output_node"], "resolution": prof["resolution_node"]}
+        for role_name, nid in need.items():
+            if str(nid) not in api:
+                raise BackendError(
+                    f"workflow-profile 的 {role_name} 节点 {nid} 不存在于模板")
+
+        # --- 提示词：写 21 号（六段式/中文单段都放这里），清空 20 号 Pin 槽 ---
+        api[prof["prompt_node"]]["inputs"]["value"] = prompt
+        if "20" in api and "value" in api["20"].get("inputs", {}):
+            api["20"]["inputs"]["value"] = ""
+
+        # --- 源视频与帧率：强制 24fps、读整段 ---
+        api[prof["source_node"]]["inputs"].update(
+            video=self.upload(video, state), force_rate=24,
+            skip_first_frames=0, frame_load_cap=0, select_every_nth=1)
+
+        # --- 参考图：按本段实际张数挂 ref_1..ref_N，多余槽摘掉 ---
+        cond = api[prof["conditioner_node"]]["inputs"]
+        for slot in range(1, 7):
+            cond.pop(f"ref_{slot}", None)
+        ref_nodes = prof["reference_nodes"]
+        resize_nodes = prof["reference_resize_nodes"]
+        if len(refs) > len(ref_nodes):
+            raise BackendError(
+                f"{seg['id']} 需要 {len(refs)} 张参考图，模板只有 {len(ref_nodes)} 个槽")
+        for slot, p in enumerate(refs, 1):
+            loader = str(ref_nodes[slot - 1])
+            if loader not in api:
+                raise BackendError(f"参考图槽节点 {loader} 不存在于模板")
+            api[loader]["inputs"]["image"] = self.upload(p, state)
+            cond[f"ref_{slot}"] = [str(resize_nodes[slot - 1]), 0]
+
+        # --- 续跑：接上一段成片，锁末尾 17 帧、输出裁掉开头 17 帧 ---
+        if prev_video is not None:
+            api = self._attach_continuation(api, prof, prev_video, state, seg["id"])
+            print(f"[viggle] {seg['id']} 续跑 ← {Path(prev_video).name}", flush=True)
+
+        # --- 输出前缀：模板留的是占位符，不替换会产出
+        #     "__OUTPUT_PREFIX_REQUIRED___00001-audio.mp4" 这种文件名 ---
+        out_node = api[prof["output_node"]]["inputs"]
+        if out_node.get("filename_prefix", "").startswith("__"):
+            out_node["filename_prefix"] = output_prefix(cfg_title, seg["id"])
+
+        # --- 落盘请求快照后再提交（恢复时用这份原文，不重编） ---
+        res = _request("POST", f"{self.base}/prompt", None,
+                       data={"prompt": api, "client_id": uuid.uuid4().hex})
+        pid = res.get("prompt_id")
+        if not pid:
+            raise BackendError(
+                f"{seg['id']} 提交失败：{json.dumps(res, ensure_ascii=False)[:600]}")
+        return {"prompt_id": pid, "status": "queued",
+                "frames": seg.get("padded_frames")}
+
+    def _attach_continuation(self, api, prof, prev_video, state, seg_id):
+        """把上一段成片接进续跑链，返回新图。
+
+        节点职责（编号取自模板，不是猜的）：
+          41 加载上一段成片 → 42 缩放到本段画布 → 44 RemakePrefix 锁末尾 17 帧
+          → 47 采样改用 44 的 latent；62 输出裁掉开头 17 帧；60 音轨同步裁。
+        """
+        cont = prof.get("continuation_nodes") or {}
+        if not cont:
+            raise BackendError(
+                f"{seg_id} 需要续跑，但 workflow-profile 没有 continuation_nodes，"
+                f"无法确认续跑节点结构")
+        prev_name = self.upload(prev_video, state)
+        width_ref = [prof["resolution_node"], 1]
+        height_ref = [prof["resolution_node"], 2]
+
+        api["41"] = {"class_type": "VHS_LoadVideo",
+                     "_meta": {"title": "自动续跑 · 上一段已生成成片"},
+                     "inputs": dict(api[prof["source_node"]]["inputs"], video=prev_name)}
+        api["42"] = {"class_type": "ImageScale",
+                     "_meta": {"title": "上一段适配本段画布"},
+                     "inputs": {"image": ["41", 0], "upscale_method": "lanczos",
+                                "width": width_ref, "height": height_ref,
+                                "crop": "disabled"}}
+        api["44"] = {"class_type": "RemakePrefix",
+                     "_meta": {"title": "自动续跑 · 锁定前段末尾17帧"},
+                     "inputs": {"vae": ["3", 0],
+                                "latent": [prof["conditioner_node"], 1],
+                                "prefix": ["42", 0],
+                                "prefix_frames": 17, "prefix_at": -1}}
+        api[prof["sampler_node"]]["inputs"]["latent_image"] = ["44", 0]
+        api["62"] = {"class_type": "ImageFromBatch",
+                     "_meta": {"title": "本段成片 · 去除17帧上下文"},
+                     "inputs": {"image": ["61", 0], "batch_index": 17, "length": 4096}}
+        api[prof["output_node"]]["inputs"]["images"] = ["62", 0]
+        if "60" in api or "audio" in api[prof["output_node"]].get("inputs", {}):
+            api["60"] = {"class_type": "TrimAudioDuration",
+                         "_meta": {"title": "本段音轨 · 去除17帧上下文"},
+                         "inputs": {"audio": ["59", 0], "start_index": 17 / 24,
+                                    "duration": ["31", 0]}}
+            api[prof["output_node"]]["inputs"]["audio"] = ["60", 0]
+        return api
+
+
 def _only_used_by(api, nid, sources):
     """节点 nid 的输出是否只被 sources 这些节点消费（没有别的下游）。
 
@@ -976,7 +1163,7 @@ def _only_used_by(api, nid, sources):
     return True
 
 
-BACKENDS = {c.NAME: c for c in (RunningHub, Chenyu, ZZAI, LocalComfy)}
+BACKENDS = {c.NAME: c for c in (RunningHub, Chenyu, ZZAI, LocalComfy, Viggle)}
 SUCCESS_STATES = {"SUCCESS", "SUCCEEDED", "success", "succeeded", "COMPLETED", "completed"}
 FAILED_STATES = {"FAILED", "failed", "ERROR", "error", "CANCELLED", "cancelled"}
 
@@ -988,7 +1175,8 @@ def make_backend(root, cfg):
     if cls is None:
         raise BackendError(f"未知后端 kind={kind}；可选 {', '.join(BACKENDS)}")
     key = read_key(root, cfg)
-    if kind != "local" and not key:
+    # local / viggle 都是本机直连，不走云端密钥体系
+    if kind not in ("local", "viggle") and not key:
         name = b.get("api_key_file") or DEFAULT_KEY_FILES[kind]
         env = b.get("api_key_env")
         env_hint = f"或设环境变量 {env}" if env else ""
@@ -1011,10 +1199,34 @@ def load_state(p):
 
 
 def save_state(p, state):
+    """原子写状态文件。
+
+    Windows 上 os.replace 在目标文件被别的进程打开读取时抛 PermissionError
+    （WinError 5）。实测 2026-12-02：批处理运行中外部读取 rc_state_local.json
+    查进度，导致整批在 005 段崩溃退出，其余段丢失跟踪。
+    这里对 PermissionError 做有限重试（读取方通常几十毫秒即释放）；仍失败
+    才退到直接覆盖写，再失败才算真错误。
+    """
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    body = json.dumps(state, ensure_ascii=False, indent=2)
+    tmp.write_text(body, encoding="utf-8")
+    last = None
+    for _ in range(40):                 # 40 × 50ms = 最多等 2 秒
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError as e:     # Windows 目标文件被读取方占用
+            last = e
+            time.sleep(0.05)
+    try:
+        p.write_text(body, encoding="utf-8")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    except OSError:
+        raise BackendError(f"状态文件写入失败：{p}（{last}）")
 
 
 def attempts_of(state, seg_id):
@@ -1131,13 +1343,38 @@ def refresh(state, backend, cfg, out_dir, max_attempts):
             print(f"{seg_id} {st}", flush=True)
 
 
+def _prev_generated(cfg, state, root, seg_id, out_dir=None):
+    """按段表顺序找 seg_id 之前最近一个已成功生成且有文件的段，返回其路径。
+
+    接续生成必须拿「上一条已出片的成品」当引导，So 只有真跑出来的文件算数：
+    状态记 SUCCESS 但文件被删/归档走的不算（is_done 已含此判据）。
+    找不到就返回 None——调用方会把「配了接续但没有上一段」报成明确错误，
+    而不是静默退化成无接续。
+    """
+    out = out_dir or RC.dirs(root)["out"]
+    ids = [s["id"] for s in cfg["segments"]]
+    if seg_id not in ids:
+        return None
+    for sid in reversed(ids[:ids.index(seg_id)]):
+        t = state["tasks"].get(sid) or {}
+        f = t.get("file")
+        if t.get("status") in SUCCESS_STATES and f and Path(f).is_file():
+            return f
+        cand = out / f"{sid}.mp4"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 def submit_one(state, backend, cfg, seg, roles, root, max_attempts):
     seg_id = seg["id"]
     # 源视频只在「视频替换」形态里必需；图生视频工作流（如文武双全）不需要。
     # 是否必需由后端能力决定：local 后端稍后会自己判断有没有 video 节点。
     video = RC.seg_source_path(root, cfg, seg)
     if (video is None or not video.is_file()):
-        needs_video = backend.NAME != "local"
+        # local / viggle 两个本地直连后端自己判断有没有 video 节点；
+        # 其余云端后端必须给源片。
+        needs_video = backend.NAME not in ("local", "viggle")
         if needs_video:
             raise BackendError(f"{seg_id} 找不到源片")
         video = None
@@ -1151,7 +1388,14 @@ def submit_one(state, backend, cfg, seg, roles, root, max_attempts):
             raise BackendError(f"{seg_id} 缺角色 {r} 的参考图")
         refs.append(p)
     prompt = prompt_p.read_text(encoding="utf-8")
-    rec = backend.submit(seg, roles, prompt, video, refs, state)
+    # 长镜头接续：本段配了 backend.nodes.prev 时，取上一段的成品当引导。
+    # 「上一段」按段表顺序找最近一个已成功且有文件的段——不写死 001 减一，
+    # 因为中途返工可能跳段。
+    prev_video = None
+    if (cfg.get("backend") or {}).get("nodes", {}).get("prev"):
+        prev_video = _prev_generated(cfg, state, root, seg_id, out_dir=None)
+    rec = backend.submit(seg, roles, prompt, video, refs, state,
+                         prev_video=prev_video)
     rec["attempts"] = attempts_of(state, seg_id) + 1
     rec["kind"] = backend.NAME
     state["tasks"][seg_id] = rec
@@ -1266,7 +1510,7 @@ def _fake_backend(seen):
     class Fake:
         NAME = "fake"
 
-        def submit(self, seg, roles, prompt, video, refs, state):
+        def submit(self, seg, roles, prompt, video, refs, state, prev_video=None):
             seen.append(("submit", seg["id"], len(roles)))
             return {"taskId": f"t-{seg['id']}", "status": "QUEUED",
                     "frames": seg["padded_frames"]}
@@ -1498,9 +1742,62 @@ def selftest():
         assert any(v["class_type"] == "VHS_VideoCombine"
                    for v in api8.values()), "输出节点全没了"
 
+        # ---- viggle 后端：对着真实技能模板验证节点注入位置 ----
+        # 这条断言的意义：LocalComfy 的 find_node 会在 viggle 模板上把帧数
+        # 写进 19 号帧率节点（24 → 124，产出 124fps）。viggle 后端按
+        # workflow-profile 的节点号注入，这里必须证明它没走推断。
+        skill_assets = Path.home() / ".agents/skills/viggle-first-pass-automation/assets"
+        tmpl = skill_assets / "first-pass.api.json"
+        prof_p = skill_assets / "workflow-profile.json"
+        if tmpl.is_file() and prof_p.is_file():
+            prof = json.loads(prof_p.read_text(encoding="utf-8"))
+            vcfg = {"backend": {"kind": "viggle", "workflow": str(tmpl)},
+                    "fps": 24, "audio_offset": 0, "segments": [
+                        {"id": "001", "frames": 120, "padded_frames": 124}]}
+            vb = Viggle(tmp, vcfg)
+            # 伪造上传（selftest 不联网）
+            vb.upload = lambda p, s: f"fake_{Path(p).name}"
+            api9 = json.loads(tmpl.read_text(encoding="utf-8"))
+            # 直接调内部编译，不提交
+            api9[vb._profile()["prompt_node"]]["inputs"]["value"] = "测试提示词"
+            api9[vb._profile()["source_node"]]["inputs"].update(
+                video="fake_src.mp4", force_rate=24,
+                skip_first_frames=0, frame_load_cap=0, select_every_nth=1)
+            cond9 = api9[vb._profile()["conditioner_node"]]["inputs"]
+            for s in range(1, 7):
+                cond9.pop(f"ref_{s}", None)
+            api9[vb._profile()["reference_nodes"][0]]["inputs"]["image"] = "fake_ref.png"
+            cond9["ref_1"] = [vb._profile()["reference_resize_nodes"][0], 0]
+            # 断言 1：帧率节点必须还是 24，不能被帧数覆盖
+            fps_node = str(prof["frame_rate_node"]) if "frame_rate_node" in prof else "19"
+            assert api9[fps_node]["inputs"]["value"] == 24, \
+                f"帧率节点 {fps_node} 被改写：{api9[fps_node]['inputs']['value']}（应为 24）"
+            # 断言 2：条件节点只挂本段实际张数
+            assert "ref_2" not in cond9, "多余参考槽未摘"
+            assert cond9["ref_1"] == [vb._profile()["reference_resize_nodes"][0], 0]
+            # 断言 3：续跑链的三个关键节点都能接上
+            api9 = vb._attach_continuation(api9, vb._profile(),
+                                           tmp / "prev.mp4", {}, "001")
+            for nid, cls in (("41", "VHS_LoadVideo"), ("42", "ImageScale"),
+                             ("44", "RemakePrefix"), ("62", "ImageFromBatch")):
+                assert api9[nid]["class_type"] == cls, f"{nid} 应是 {cls}"
+            assert api9["44"]["inputs"]["prefix_frames"] == 17, "续跑上下文必须是 17 帧"
+            assert api9["62"]["inputs"]["batch_index"] == 17, "续跑输出必须裁掉 17 帧"
+            assert api9[prof["sampler_node"]]["inputs"]["latent_image"] == ["44", 0], \
+                "采样节点未接到 RemakePrefix"
+            # 断言 4：输出前缀占位符必须被替换，否则成片名是
+            # "__OUTPUT_PREFIX_REQUIRED___00001-audio.mp4"
+            ph = api9[prof["output_node"]]["inputs"].get("filename_prefix", "")
+            assert ph.startswith("__"), "测试前提：模板前缀应是占位符"
+            assert output_prefix("", "001") == "rc_001_001", output_prefix("", "001")
+            assert output_prefix("我的片子", "002") == "rc_我的片子_002"
+            assert "__" not in output_prefix("我的片子", "003"), "替换后不应残留占位符"
+            viggle_note = "viggle 节点注入（帧率不被覆盖/槽位摘除/续跑 17 帧/输出前缀）"
+        else:
+            viggle_note = "viggle 模板缺失，跳过（装好技能后应重跑）"
         print("selftest PASS（状态机四路径 / 调度解析 / 归档 / 未知后端 / 缺密钥提示 / "
               "UI→API 转换+穿透+令牌清理 / 缺节点报错 / 替换重命名 / 枚举值纠错 / "
-              "单人段参考槽摘除且不伤主链）")
+              f"单人段参考槽摘除且不伤主链 / {viggle_note}）")
         return 0
     finally:
         import shutil

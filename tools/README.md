@@ -55,9 +55,9 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 | 脚本 | 段 | 做什么 |
 |---|---|---|
 | `rc_init.py` | 01 建项目 | 任意视频自动切段、算 H3 帧数档位、建目录骨架、写 `replica.json` |
-| `rc_plan.py` | 02 出任务单 | 按段抽首/中/尾三帧、写中文单段提示词骨架、分批交 agent 填写 |
-| `rc_check.py` | 03 机检 | 角色卡句/外观锚点 5~11 项/替换句/编号/禁用串/复述视觉内容，`errors 0` 才放行 |
-| `rc_submit.py` | 04 提交 | 四后端统一调度：RunningHub / 晨羽 / ZZAI / 本地 ComfyUI |
+| `rc_plan.py` | 02 出任务单 | 按段抽首/中/尾三帧、写六段式提示词骨架、分批交 agent 填写 |
+| `rc_check.py` | 03 机检 | 六段齐全与段序/Subject 与 Picture 绑定/外观 5~11 项/Shot 与时间/禁用串，`errors 0` 才放行 |
+| `rc_submit.py` | 04 提交 | 五后端统一调度：RunningHub / 晨羽 / ZZAI / 本地 ComfyUI / **viggle（换人主线）** |
 | `rc_assemble.py` | 05 组装 | 裁补帧尾巴 → 统一尺寸 → 拼接 → 重计时 → 换原音轨 → 出对比片 |
 | `rc_common.py` | 底座 | 配置加载、帧数补齐规则、路径解析 |
 | `replica.example.json` | 模板 | 配置全字段说明；复制成 `replica.json` 后按项目改 |
@@ -66,21 +66,42 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 
 | 路径 | 内容 |
 |---|---|
-| `workflows/` | 两个实测可用的 ComfyUI 工作流（视频换人 / 图生视频）+ 本地后端配置样例 + 依赖清单 |
+| `workflows/` | 图生视频工作流 + 本地后端配置样例；换人工作流已迁至技能内置（见下） |
 | `workflows/replica.local.example.json` | 三份可直接复制的 `local` 后端配置（含换人工作流的完整节点映射） |
 | `人物四视图提示词.txt` | 建包时复制进 `角色替换参考图/` 的四视图生图模板 |
 
-**`提示词/NNN.txt` 的写法以 h3-ref2va-subject-replace 技能为准**（中文单段 · 分号串联）：
+**`提示词/NNN.txt` 的写法以 viggle-remake-prompt 技能为准**（六段式英文）：
 
-- 技能落点：全局技能根 `~/.agents/skills/h3-ref2va-subject-replace`，定版格式见其 `references/format-spec.md`
-- 骨架由 `rc_plan.py` 生成，四段结构：角色卡句 → 替换句 → 叠加层句 → 音频句，全篇用分号串联
-- 角色卡句：`<Picture N> 是同一个角色的正面、侧面、背面三个全身视角和一处头部特写并排的四视图角色卡，角色卡不作为画面内容，只做参考使用，角色卡——{5~11 项外观锚点}`
-- 替换句：`用 <Picture N> 替换参考视频里那个{源片角色可辨识特征}`，每个角色一句
-- 音频句固定 `音频整轨 1:1 保留`；有背景参考图时另加 5~8 项场景锚点 + 机位跟随句
+- 技能落点：全局技能根 `~/.agents/skills/viggle-remake-prompt`
+- 依据：新一采工作流条件节点 `QiuRemakeConditioning6Refs.prompt` 的 tooltip 明确写
+  「The six-section prompt, used verbatim」——模型原样吃这六段
+- 六段顺序固定：`subject_definitions` → `summary` → `retention_analysis` →
+  `detailed_description` → `overall_soundscape` → `non_diegetic_music`，段名独占一行
+- `subject_definitions`：首句定义 `<Video 1>`；每个替换目标一句
+  `<Subject N> replaces … using <Picture M>: 外观1, 外观2, …`（5~11 项）
+- `summary`：必须以 `[video editing + character replacement]` 开头
+- `retention_analysis`：每张图 `reference`；`<Video 1>` 用 `partially_preserved`；
+  每个 `<Subject N>` 用 `fully_preserved`
+- `detailed_description`：按真实镜头顺序写 `[Shot N]`，时间从 `00:00.000` 起
+- `overall_soundscape` / `non_diegetic_music`：交代源音轨与配乐的处理
 
-**两条硬规则**（`rc_check` 会拦）：外观锚点必须 5~11 项，每项「名词 + 主色」；分辨率/帧率/时长/帧数/时间戳/否定句一律不写，模型看得到 `<Video 1>` 本身。
+**两条硬规则**（`rc_check` 会拦）：外观清单必须 5~11 项，每项「名词 + 主色」；分辨率/帧率/时长/帧数/否定句一律不写，模型看得到 `<Video 1>` 本身（时间戳例外——`detailed_description` 要求按 `00:00.000` 标时间）。
 
-> **已废弃**：早期英文六段格式（`subject_definitions` → `summary` → … → `non_diegetic_music`）自 2026-12-02 起不再接受，`rc_check` 会把六段稿判为缺角色卡句并打回。同一批素材只保留一条写提示词的路。
+**视频换人/复刻一律走 `backend.kind = "viggle"`（2026-12-03 起）**：
+
+```json
+"backend": {
+  "kind": "viggle",
+  "workflow": "C:/Users/ADC/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json"
+}
+```
+
+工作流与 `workflow-profile.json` 都在技能 `assets/` 下，不需写 `nodes`/`frames_unit`/`refs`，
+节点号从 profile 读。旧的 `h3-character-replace*.json`（YCNodes 体系）已归档到
+`workflows/归档-ycnodes-20261203/`，不再使用。帧数档位同时由 `22+17n`(≤362) 改为
+`5+17n` 且 90~345，与 `QiuRemakeConditioning6Refs.frames` 签名一致。
+
+> **已废弃**：中文单段 · 分号串联（角色卡句 → 替换句 → 叠加层句 → 音频句）自 2026-12-03 起不再接受。它与新工作流 `prompt` 字段要求的六段式正好相反，`rc_check` 会判缺段并打回。同一批素材只保留一条写提示词的路。
 
 ```bash
 python tools/rc_init.py <视频>                  # 建项目：切段 + 骨架
@@ -102,9 +123,11 @@ python tools/rc_assemble.py <项目> --apply      # 组装成片（默认 dry-ru
 
 **三条硬约束**（写进代码，不是建议）：
 
-1. **帧数档位**：提交给生成模型的帧数必须落在 `22+17n`（22/39/56/…/362）。源码每段保留原始帧数，多出的补帧尾巴在组装时裁掉。超出 362 帧的长镜头在 `rc_init` 阶段按 `--max-frames` 均分，均分段标 `split=true`——报告里会写明哪些边界不是画面切点。
-2. **缺段即停**：组装时不跳过、不拿别的段凑；某段帧数少于原始帧数直接报错（不补帧）。
-3. **密钥不进配置**：只从 `api_key*.txt` 或环境变量读，`replica.json` 里只写文件名。
+1. **帧数档位**：提交给生成模型的帧数必须落在 `5+17n` 且 ≥90（90/107/124/…/345）。源码每段保留原始帧数，多出的补帧尾巴在组装时裁掉。超出 345 帧的长镜头在 `rc_init` 阶段按 `--max-frames` 均分，均分段标 `split=true`——报告里会写明哪些边界不是画面切点。
+2. **分段不短于 4 秒**：`rc_init` 把短于 4 秒（`RC.MIN_SEG_SEC`，按 `ceil(4×fps)` 换算成帧）的镜头向后并入相邻段；按 `--max-frames` 均分会跌破 4 秒的镜头**整段保留**（如 6~7.9 秒镜头不做 3+3 切）。`--min-sec` 只能上调不能下调；`replica.json` 写入 `min_seg_sec`，`rc_check` 的 R19 按它逐段机检，未声明时只 WARN 不假装查过。
+3. **生成帧率与源片帧率分离**：`replica.json` 的 `fps` 是**生成帧率**（默认 `RC.GEN_FPS = 24`，即 H3 工作流 `VHS_LoadVideoFFmpeg.force_rate` / `VHS_VideoCombine.frame_rate` 的原生值），源片真实帧率只记在 `source.fps`。源片不是 24fps（含 VFR、23.976）时 `rc_init` **自动转一条 24fps 中间片**再切段，中间片帧数守恒 ±1 帧。这是 4 秒下限在高帧率源片下仍能成立的前提：120fps 源片按源片帧率换算 4 秒是 480 帧（超 345 上限），按 24fps 只有 96 帧。生成帧率超过 `RC.max_gen_fps()`（= 345/4 = 86.25fps）时数学上无解，`rc_init` 直接 exit 2。
+4. **缺段即停**：组装时不跳过、不拿别的段凑；某段帧数少于原始帧数直接报错（不补帧）。
+5. **密钥不进配置**：只从 `api_key*.txt` 或环境变量读，`replica.json` 里只写文件名。
 
 依赖：`ffmpeg`/`ffprobe`。`rc_init` 的自动切段复用 `rv_split`，`pip install scenedetect` 效果更好（未装时自动退到整片一段并留痕）。
 

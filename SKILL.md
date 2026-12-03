@@ -3,7 +3,7 @@ name: ai-short-drama-studio
 description: "AI 短剧与短视频工作室（双形态·十段弹性路由）：概念→角色→世界观→分场→剧本融合→资产→表演→分镜提示词→出片→后期发布，每段可单独进入也可顺序推进，上游改动只标下游过期。用于 AI 短剧、漫剧、动态漫、竖屏微短剧、60 秒内短视频、口播脚本、开场钩子、发布文案与标签；提到即梦短剧工作室、Seedance、DreamScript、Anycook、DreamShot、宫格分镜、@素材引用、素材锚点、角色设定卡、画风三层、光影三件套、运镜三参数、多集项目、连续性台账、段缝衔接、转场、视频延长、配音/TTS、人脸审核、审核敏感词、否定约束失效、分镜提示词、关键帧、三层工艺分离、多人戏调度、场景首现、视觉验收、分镜 JSON 校验、参考视频对标、时长预算、字幕封面参数、调色、完播率时使用；出现人脸漂移、角色跨集不像、画风漂移、运镜执行不出、拼接跳帧、口播超时长等故障排障时也用；用户说「只做分镜」「只写提示词」「以我上传的剧本为准」「回到第 8 场改一下」这类单段入口同样适用。AI short-drama and short-video studio (dual form, ten-stage elastic routing): stage-level entry points, artifact-driven progress, layered rework backflow, spoken-word duration budget, hook taxonomy, publish package, Seedance storyboard prompts, grid storyboard JSON, camera grammar, art-style layers, character sheets, performance craft, action previs, publish diagnostics."
 license: MIT
 metadata:
-  version: 3.2.0
+  version: 4.0.0
 ---
 
 # AI 短剧/短视频工作室（十段弹性路由 · Seedance 出片）
@@ -112,7 +112,7 @@ metadata:
 | 「前 3 秒钩子怎么写才留人」 | Hook 六分类（`references/short-video-studio.md`） |
 | 「短视频拍完还要准备什么才能发」 | 发布台（封面/文案/标签/评论引导） |
 | 「一镜多长才不会被模型糊成一团」 | 单镜 1.5s 下限（通用机制） |
-| 「配音想用克隆音色/每个角色一个固定声音」 | 声音与配音 → VoiceStudio 自建音色（`references/audio-voice.md` 三、五节 + `scripts/tts_voice.py`） |
+| 「配音想用克隆音色/每个角色一个固定声音」 | 声音与配音（`references/audio-voice.md` 三、五节 Edge TTS 落地） |
 | 「运镜写了但生成出来乱动/推镜变成变焦」 | 运镜语法与参数（`references/camera-grammar.md`） |
 | 「环绕/推镜转太快没到位，怎么写得准」 | 运镜三参数：起点景别、终点景别、耗时（`references/camera-grammar.md` 一二节） |
 | 「想要有压迫感又不土的光，怎么写」 | 情绪化运镜十式 + 光源三件套（`references/camera-grammar.md` 三节、`references/visual-lexicon.md` 四节） |
@@ -401,7 +401,6 @@ metadata:
 | `scripts/init_project.py` | 多集项目脚手架：生成七目录骨架与集级子目录（不含 studio.json；要配置文件用 `studio.py init`） |
 | `scripts/short_plan.py` | 短视频脚本机检：口播字数是否落在目标时长可听区间、单镜 ≥1.5s、时间轴断档、钩子小节存在且非敷衍、发布包三件是否齐；`--target` 反推口播字数与镜头数 |
 | `scripts/studio.py` | 工作室总控：`init` 建项目配置与五工位目录、`status` 扫盘出五工位进度＋当前焦点工位＋改稿影响提示、`check` 串起剧本/分镜/引用/清单/场景板机检、`board` 出单文件 HTML 看板 |
-| `scripts/tts_voice.py` | 配音合成：按 `【角色｜profile_id｜style】` 标注稿调本地 VoiceStudio（`/v1/audio/speech`）逐段出 mp3，读 `studio.json` 的 `voices` 音色表；`--dry-run` 先看解析、`--list-voices` 核对 profile_id |
 | `scripts/archive_old_docx.py` | docx 交付版本管理：旧版自动移入 `_旧版归档/`（保留清单 / `--dry-run` 预览 / 占用容错） |
 | `scripts/sync_entity.py` | 技能实体同步：备份 → 差异扫描 → 同步 → md5 复核一条链（`--dry-run` 预演 / `--prune` 清多余） |
 | `scripts/check_double_root.py` | 技能双根核对与补链（`.zcode`+`.agents` 双根部署）：内容 md5 + 硬链 samefile 逐件核对；只修「内容相同非硬链」（`--fix`），不一致只报告 |
@@ -430,7 +429,7 @@ metadata:
 
 ## 更新记录
 
-**当前版本 3.1.0**（版本号权威=front-matter 的 `metadata.version`）。完整版本史见 [`docs/CHANGELOG-skill.md`](docs/CHANGELOG-skill.md)。
+**当前版本 4.0.0**（版本号权威=front-matter 的 `metadata.version`）。完整版本史见 [`docs/CHANGELOG-skill.md`](docs/CHANGELOG-skill.md)。
 
 v3.1.0（2026-11-26）改的是「agent 怎么可靠调用这台机器」，不改工艺：
 

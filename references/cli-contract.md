@@ -161,7 +161,7 @@ elif rc in (0, 1):
 
 ### 无 `--json`（纯人类可读或纯写盘）
 
-`init_project.py` / `make_grid.py` / `concat_clips.py` / `trim_clips.py` / `gen_script.py` / `archive_old_docx.py` / `fix_table_pagination.py` / `style_code_blocks.py` / `sync_entity.py` / `check_double_root.py` / `tts_voice.py` / `gen_scene_sheet.py`。
+`init_project.py` / `make_grid.py` / `concat_clips.py` / `trim_clips.py` / `gen_script.py` / `archive_old_docx.py` / `fix_table_pagination.py` / `style_code_blocks.py` / `sync_entity.py` / `check_double_root.py` / `gen_scene_sheet.py`。
 
 这些是「做一件事」而非「查一件事」的脚本，agent 只需判退出码，不需要解析输出。需要机读进度时读它们落盘的产物文件。
 

@@ -69,7 +69,7 @@
 | 悲伤 | 是否掩饰、是否直接表达 |
 | 三句示例 | 同一角色的三句台词，供配音与台词改写对照 |
 
-语言风格落到 `audio-voice.md` 的音色表与 `scripts/tts_voice.py` 的 style 标注。
+语言风格落到 `audio-voice.md` 的音色与 style 标注。
 
 ### 6. 关系网络
 

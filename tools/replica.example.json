@@ -9,11 +9,15 @@
     "duration": 0.0,
     "width": 0,
     "height": 0,
-    "fps": 24.0
+    "fps": 24.0,
+    "_fps说明": "源片真实帧率。与顶层 fps（生成帧率）不同时，说明 rc_init 会先转中间片。"
   },
 
   "fps": 24,
-  "_fps说明": "成片目标帧率。生成段帧率与此不同时，rc_assemble 会用 setpts 重计时（不增删帧）。",
+  "_fps说明": "生成帧率（不是源片帧率）。默认 24 = H3 工作流原生帧率。rc_assemble 按它重计时、rc_check 按它把帧数换算成秒数。源片真实帧率见 source.fps；源片不是 24fps 时 rc_init 会自动转 24fps 中间片再切段。超过 86.25fps 时 4 秒段必然超出 345 帧上限，rc_init 会直接报错。",
+
+  "min_seg_sec": 4.0,
+  "_min_seg_sec说明": "分段时间下限（秒）。rc_init 建包时写入，rc_check 的 R19 按它逐段机检；4 秒是硬下限，低于它的段生成成本翻倍且还原度低。老包没有这项时 R19 只 WARN 跳过。",
 
   "audio_offset": 0.0,
   "_audio_offset说明": "原片音轨裁掉的开头秒数。原片开头有不进成片的片头时填正数。",
@@ -24,18 +28,20 @@
   "segments": [
     {
       "id": "001",
-      "frames": 36,
-      "_frames说明": "该段在成片里保留的原始帧数。生成片多出来的补帧尾巴会裁掉。",
-      "padded_frames": 39,
-      "_padded_frames说明": "提交给生成模型的总帧数，必须落在 22+17n 档位上。由 rc_init --reindex 重算，不要手改。",
+      "frames": 96,
+      "_frames说明": "该段在成片里保留的原始帧数。生成片多出来的补帧尾巴会裁掉。必须满足 frames/fps ≥ min_seg_sec（24fps 下 4 秒 = 96 帧）。",
+      "padded_frames": 107,
+      "_padded_frames说明": "提交给生成模型的总帧数，必须落在 5+17n 档位且 ≥90（90/107/…/345）。由 rc_init --reindex 重算，不要手改。",
       "role": "甲",
       "_role说明": "出镜角色，逗号分隔。留空 = 该段直接用原片不生成。角色名必须与 角色替换参考图/ 下的文件名一致（不含扩展名）。",
-      "source": "分段生成用/001 36.mp4",
+      "source": "分段生成用/001 96.mp4",
       "split": false,
       "_split说明": "true = 这一段是长镜头均分出来的，边界不是画面切点。",
+      "merged": false,
+      "_merged说明": "true = 这一段是短镜头并入相邻段产生的（受 4 秒下限约束），边界不是原生切点。",
       "from_shot": "S001",
       "start": 0.0,
-      "end": 1.5
+      "end": 4.0
     }
   ],
 

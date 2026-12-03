@@ -1,13 +1,15 @@
 {
-  "_说明": "本地 ComfyUI 后端的实测配置样例。复制到项目根的 replica.json 后按需改 title / segments / 角色。",
-  "_两个工作流的分工": {
-    "h3-text-to-video": "图生视频：拿参考图从零生成。适合无需保留原片的镜头。",
-    "h3-character-replace": "视频换人：参考视频当运动/构图骨架，只换画面里的人。背景、动作、镜头运动沿用原片。"
+  "_说明": "后端配置样例。复制到项目根的 replica.json 后按需改 title / segments / 角色。视频换人一律用 viggle 后端；local 只给图生视频用。",
+  "_两个后端的分工": {
+    "viggle": "视频换人/复刻（唯一入口）：工作流在技能里，节点号由 workflow-profile 提供，不用写 nodes。",
+    "local": "本机自有工作流的通用后端（如图生视频 h3-text-to-video）。UI 格式直喂，节点号可能要显式写。"
   },
   "示例_视频换人": {
+    "_说明": "这是视频换人/复刻的主线配置。不需要 nodes / frames_unit / refs / node_subst / node_drop。",
     "schema": "replica/1",
     "title": "我的换人项目",
     "fps": 24,
+    "min_seg_sec": 4.0,
     "audio_offset": 0,
     "audio_source": "原片音轨.m4a",
     "segments": [
@@ -22,31 +24,9 @@
       }
     ],
     "backend": {
-      "kind": "local",
+      "kind": "viggle",
       "endpoint": "http://127.0.0.1:8188",
-      "workflow": "tools/workflows/h3-character-replace.json",
-      "nodes": {
-        "prompt": "248",
-        "frames": "247",
-        "video": "286",
-        "refs": [
-          "215"
-        ]
-      },
-      "node_subst": {},
-      "node_drop": [],
-      "node_values": {
-        "209": {
-          "aspect_ratio": "16:9 (Widescreen)",
-          "megapixels": 0.4
-        },
-        "636": {
-          "width": 1920,
-          "height": 1080
-        }
-      },
-      "frames_unit": "seconds",
-      "enum_fallback": {},
+      "workflow": "C:/Users/ADC/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json",
       "concurrency": 1,
       "max_attempts": 1,
       "roles": {}
@@ -58,6 +38,7 @@
     }
   },
   "示例_图生视频": {
+    "_说明": "图生视频仍走 local 后端；这个工作流必须显式写节点号。",
     "schema": "replica/1",
     "title": "我的生成项目",
     "fps": 24,
@@ -102,26 +83,28 @@
     }
   },
   "_字段速查": {
-    "kind": "local | runninghub | chenyu | zzai",
-    "workflow": "工作流 json 路径，UI 格式或 API 格式都认",
-    "nodes": "留空 = 按 class_type 自动推断；图生视频这类会猜错的必须显式写。prompt/frames 是真落点节点，refs 是 LoadImage 节点号列表",
-    "node_subst": "本机缺节点的替换表。简写 {\"缺的类型\":\"本机类型\"}；输入名不同要带 rename：{\"缺的类型\":{\"to\":\"本机类型\",\"rename\":{\"旧输入名\":\"新输入名\"}}}",
-    "node_drop": "纯控制节点（无数据输出）可移除的类型，如 UniBlockSwap / ReservedVRAMSetter",
-    "node_values": "覆盖工作流里写死的 widget 值，如 {\"252\":{\"megapixels\":0.9}}。ResolutionSelector 的 megapixels 决定输出尺寸",
-    "frames_unit": "frames（INTConstant 类）| seconds（PrimitiveFloat 类，按 fps 换算）。图生视频工作流用 seconds，填错时长差 fps 倍",
-    "enum_fallback": "本机不可用的能力档降级，如 nvidia_rtx_vsr → lanczos",
+    "kind": "viggle（换人主线）| local（自有工作流）| runninghub | chenyu | zzai",
+    "workflow": "工作流 json 路径。viggle 必须指技能 assets/first-pass.api.json（profile 必须在同目录）",
+    "nodes": "仅 local 用。留空 = 按 class_type 自动推断；图生视频这类会猜错的必须显式写。viggle 不用写，节点号从 profile 读",
+    "node_subst": "仅 local。本机缺节点的替换表。简写 {\"缺的类型\":\"本机类型\"}；输入名不同要带 rename",
+    "node_drop": "仅 local。纯控制节点（无数据输出）可移除的类型",
+    "node_values": "仅 local。覆盖工作流里写死的 widget 值",
+    "frames_unit": "仅 local。frames（INTConstant 类）| seconds（PrimitiveFloat 类）。viggle 不注入帧数——由源片实际帧数驱动",
+    "enum_fallback": "仅 local。本机不可用的能力档降级，如 nvidia_rtx_vsr → lanczos",
     "concurrency": "同时提交几段；本地单卡建议 1（显存只有一块）",
     "max_attempts": "同一段连续失败几次放弃",
     "roles": "rc_check 用它核对提示词是否写出了参考图的身份特征"
   },
-  "_并发提醒": "本地 ComfyUI 单卡：concurrency 设 1。设 2 以上会让两个任务抢显存，实测 16GB 卡跑 H3 高分辨率阶段已占满 19.9GB（含换页），并发必 OOM。",
-  "_换人工作流硬约束": {
-    "每段时长": "≤7 秒。超过要按分镜切开，或用工作流自带的长视频接续模块。这是工作流作者写进说明节点的约束，不是本项目的保守估计。",
-    "片段长度档位": "padded_frames 必须是 22+17n（rc_init --reindex 自动算）。参考视频链路里有 ImageExpandBatch+ 按此档位补帧。",
-    "单段提交": "concurrency 必须为 1。该工作流双阶段采样 + latent 放大，显存峰值高于图生视频。"
+  "_并发提醒": "本地 ComfyUI 单卡：concurrency 设 1。设 2 以上会让两个任务抢显存，16GB 卡跑 H3 高分辨率阶段已占满，并发必 OOM。",
+  "_viggle 换人硬约束": {
+    "帧数档位": "5+17n 且 90 ≤ frames ≤ 345（90/107/124/…/345）。来自 QiuRemakeConditioning6Refs.frames 签名。rc_init --reindex 自动算。",
+    "帧数来源": "由源片实际帧数驱动，不注入参数。实测 120 帧源片 → 120 帧成片。段表 frames/padded_frames 只供 rc_check 与 rc_assemble 判裁切。",
+    "分段时间下限": "4 秒（min_seg_sec）。太短的段生成量翻倍且还原度低。",
+    "输出分辨率": "0.5MP / 32 对齐，16:9 为 960×544；短边必须落在 480–736。",
+    "单段提交": "concurrency 必须为 1。"
   },
-  "_分辨率对照": {
-    "_来源": "h3-generic-video-replica 工作流自带的 ResolutionSelector 对照表（multiple=32，16:9）",
+  "_local 图生视频分辨率对照": {
+    "_来源": "h3-text-to-video 工作流自带的 ResolutionSelector 对照表（multiple=32，16:9）",
     "0.4": "864x480",
     "0.6": "1056x608",
     "0.9": "1280x736",
@@ -130,7 +113,8 @@
     "2.0": "1920x1088"
   },
   "_实测基线": {
-    "text_to_video": "277 帧约 8 分钟出片（1664x928，24fps，含 AAC）。低分辨率 152s + 高分辨率 6 步 × 59s",
+    "viggle_换人": "120 帧 / 5.0s 段，960×544，约 3 分钟出片（含音轨）。2026-12-03 两轮实跑 success。",
+    "text_to_video": "277 帧约 8 分钟出片（1664x928，24fps，含 AAC）。",
     "环境": "ComfyUI 0.46.4 / RTX 5070 Ti 16GB / CUDA 13.0"
   }
 }

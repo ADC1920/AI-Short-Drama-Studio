@@ -9,20 +9,36 @@
 本模块只放确定性逻辑：读配置、算帧数、映射路径。不猜语义、不调模型。
 
 帧数补齐规则（H3 系模型的硬约束，不是本项目的选择）：
-  可生成帧数 = 22 + 17n（22 / 39 / 56 / … / 362）。
+  可生成帧数 = 5 + 17n，且 90 ≤ frames ≤ 345（90 / 107 / 124 / … / 345）。
   段原始帧数必须抬到不小于它的最小可生成值，多出来的尾巴在组装时裁掉。
+
+  这组边界来自新一采工作流（viggle-first-pass-automation）条件节点的签名：
+  QiuRemakeConditioning6Refs.frames = INT(default 124, min 90, max 345, step 17)，
+  tooltip 明确为「17n+5」。旧值 22+17n / 362 属 YCNodes 体系，已随旧工作流弃用。
+  下限 90 是硬门槛：短于 90 帧的内容模型按 90 帧出，多出的部分在组装时裁掉。
 
 退出码（对齐 references/cli-contract.md）：0=成功, 1=校验失败, 2=用法/环境错误。
 """
 import json
+import math
 import sys
 from pathlib import Path
 
 FFMPEG_NAMES = ("ffmpeg", "ffprobe")
-FRAME_BASE = 22        # H3 可生成帧数起点
+FRAME_BASE = 5         # H3 可生成帧数公式起点（5 + 17n）
+FRAME_MIN = 90         # H3 可生成帧数下限（节点签名 min）
 FRAME_STEP = 17        # H3 可生成帧数步长
-FRAME_MAX = 362        # H3 单段上限
+FRAME_MAX = 345        # H3 单段上限（节点签名 max）
 SEG_DIGITS = 3         # 段号位数（001…）
+MIN_SEG_SEC = 4.0      # 复刻分段时长下限（秒）。太短的段生成量翻倍、内容还是编的
+
+# H3 工作流的原生生成帧率：新一采工作流第 19 号节点
+# （PrimitiveFloat「统一输出帧率 · 24 fps」）与 63 号 VHS_VideoCombine
+# 的 frame_rate 都取 24。生成帧率不等于它时，段源片会在工作流里被二次
+# 重采样，段表帧号与生成内容错位——所以生成帧率默认取 24，
+# 源片不是 24fps 时先把源片重采样成 24fps 中间片再切段。
+GEN_FPS = 24
+SRC_FPS_TOL = 0.01     # 源片帧率与生成帧率差超过此值才重采样（23.976 要重采样）
 
 # 老复刻包把「两人同框」写成 一号二号 一个词。支持它只为让老包能原地迁移，
 # 新项目请在 role 里用逗号分隔角色名。
@@ -41,7 +57,7 @@ class ConfigError(Exception):
 # ---------------------------------------------------------------- 帧数规则
 
 def pad_frames(original, cap=FRAME_MAX):
-    """原始帧数 → 不小于它的最小可生成帧数。
+    """原始帧数 → 不小于它的最小可生成帧数（5 + 17n，夹在 90~345）。
 
     这是 H3 硬约束的唯一实现处：任何需要「补齐后帧数」的地方都调这里，
     不要在别处重新推公式。
@@ -53,13 +69,46 @@ def pad_frames(original, cap=FRAME_MAX):
     n = 0
     while FRAME_BASE + FRAME_STEP * n < original:
         n += 1
-    return FRAME_BASE + FRAME_STEP * n
+    return max(FRAME_MIN, FRAME_BASE + FRAME_STEP * n)
 
 
 def is_valid_frames(frames):
-    """帧数是否落在 H3 可生成档位上。"""
-    return (FRAME_BASE <= frames <= FRAME_MAX
+    """帧数是否落在 H3 可生成档位上（5 + 17n 且 90 ≤ frames ≤ 345）。"""
+    return (FRAME_MIN <= frames <= FRAME_MAX
             and (frames - FRAME_BASE) % FRAME_STEP == 0)
+
+
+def min_seg_frames(fps, min_sec=MIN_SEG_SEC):
+    """分段时长下限换算成帧数：向上取整，并抬到 H3 生成下限之上。
+
+    这是「分段不得短于 4 秒」的唯一换算处。向上取整不是保守——用
+    round/int 都可能让边界镜头算出 95 帧（3.958s），下游再按帧切就是违规段。
+    """
+    return max(FRAME_MIN, int(math.ceil(float(min_sec) * float(fps))))
+
+
+def max_gen_fps(cap=FRAME_MAX, min_sec=MIN_SEG_SEC):
+    """还能合规的最大生成帧率。
+
+    判据是 ceil(min_sec × fps) ≤ cap，即 4 秒换算成帧后仍装在单段硬上限里。
+    超过它，任何切法都会要么超上限、要么跌破 4 秒——数学上无解，不是参数没调好。
+    4s / 345 帧 → 86.25fps。
+    """
+    return cap / float(min_sec)
+
+
+def needs_resample(src_fps, gen_fps=GEN_FPS, vfr=False):
+    """源片要不要先重采样成生成帧率。
+
+    VFR 源必转：可变帧率的时间轴无法用固定帧号切段，重采样顺便把它变 CFR。
+    其余按容差判：23.976 与 24 差 0.1%，组装时会累积成秒级漂移，也要转。
+    """
+    if vfr:
+        return True
+    try:
+        return abs(float(src_fps) - float(gen_fps)) > SRC_FPS_TOL
+    except (TypeError, ValueError):
+        return True
 
 
 # ---------------------------------------------------------------- 配置加载
@@ -97,6 +146,16 @@ def load_config(root):
     cfg.setdefault("backend", {})
     cfg.setdefault("output", {})
     return cfg
+
+
+def min_seg_sec(cfg):
+    """配置里的分段时间下限（秒）；未声明返回 None = 不做这项机检。
+
+    rc_init 建的新包写 `min_seg_sec`；老包接管与手写配置可能没有这项，
+    此时返回 None 让 rc_check 明确跳过并打 WARN，不假装查过。
+    """
+    v = cfg.get("min_seg_sec")
+    return float(v) if isinstance(v, (int, float)) and v > 0 else None
 
 
 # ---------------------------------------------------------------- 路径解析
@@ -229,26 +288,52 @@ def utf8_stdout():
 
 def selftest():
     """帧数规则与配置校验的单点回归。"""
-    # 规则 1：补齐后帧数是最小的 22+17n 且不小于原值
-    cases = [(1, 22), (22, 22), (23, 39), (36, 39), (39, 39), (40, 56),
-             (48, 56), (56, 56), (57, 73), (140, 141), (141, 141), (362, 362)]
+    # 规则 1：补齐后帧数是最小的 5+17n 且不小于原值，且不低于 90 下限
+    cases = [(1, 90), (5, 90), (89, 90), (90, 90), (91, 107), (96, 107),
+             (107, 107), (108, 124), (120, 124), (124, 124), (141, 141),
+             (192, 192), (240, 243), (344, 345), (345, 345)]
     for original, want in cases:
         got = pad_frames(original)
         assert got == want, f"pad_frames({original}) = {got}, 应为 {want}"
     # 边界：0 与超上限必须报错，不许静默夹紧
-    for bad in (0, -1, 363):
+    for bad in (0, -1, 346):
         try:
             pad_frames(bad)
         except ValueError:
             pass
         else:
             raise AssertionError(f"pad_frames({bad}) 应抛 ValueError")
-    # 规则 2：档位判定与生成器一致
+    # 规则 2：档位判定与生成器一致——90..345 之间步长 17，下限之下不是档位
     for n in range(0, 21):
         f = FRAME_BASE + FRAME_STEP * n
+        if f < FRAME_MIN:
+            assert not is_valid_frames(f), f"{f} 低于下限 90，不应是合法档位"
+            continue
         assert is_valid_frames(f), f"{f} 应是合法档位"
         assert not is_valid_frames(f + 1), f"{f + 1} 不应是合法档位"
+    assert is_valid_frames(90), "90 是节点签名下限，必须合法"
+    assert is_valid_frames(345), "345 是节点签名上限，必须合法"
+    assert not is_valid_frames(362), "362 属旧 YCNodes 档位，新工作流不接受"
     assert not is_valid_frames(FRAME_MAX + FRAME_STEP), "超过上限应判非法"
+    # 规则 3：4 秒下限换算——向上取整，不低于 H3 生成下限
+    assert min_seg_frames(24) == 96, min_seg_frames(24)
+    assert min_seg_frames(30) == 120, min_seg_frames(30)
+    assert min_seg_frames(23.976) == 96, min_seg_frames(23.976)   # 95.9 → 96
+    assert min_seg_frames(25) == 100, min_seg_frames(25)
+    assert min_seg_frames(1) == FRAME_MIN, "极低帧率时不应低于 H3 下限 90"
+    assert min_seg_frames(24, 6.0) == 144, min_seg_frames(24, 6.0)
+    # 规则 4：生成帧率可行为上限——4 秒换算成帧后必须装进单段硬上限
+    assert abs(max_gen_fps() - 86.25) < 1e-9, max_gen_fps()
+    assert min_seg_frames(86) <= FRAME_MAX, "86fps 仍应可行"
+    assert min_seg_frames(87) > FRAME_MAX, "87fps 应超上限（数学无解）"
+    assert GEN_FPS == 24, "生成帧率默认值应与 H3 工作流原生帧率一致"
+    # 规则 5：源片要不要重采样
+    assert not needs_resample(24, 24), "同为 24fps 不应重采样"
+    assert not needs_resample(24.0, 24.0), "浮点 24.0 与 24 等同"
+    assert needs_resample(30, 24), "30fps 源片必须重采样"
+    assert needs_resample(120, 24), "120fps 源片必须重采样"
+    assert needs_resample(23.976, 24), "23.976 与 24 差 0.1%，会累积漂移，要重采样"
+    assert needs_resample(24, 24, vfr=True), "VFR 源必转（时间轴不可按固定帧号切）"
     # 规则 3：配置缺字段时抛 ConfigError 而不是 KeyError
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:

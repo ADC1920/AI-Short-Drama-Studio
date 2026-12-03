@@ -32,22 +32,43 @@ import rv_common as C           # noqa: E402
 DEFAULT_BATCH = 5
 FRAME_POINTS = (("first", 0.06), ("mid", 0.5), ("last", 0.94))
 
-# 提示词契约：中文单段 · 分号串联（h3-ref2va-subject-replace 定版格式）。
+# 提示词契约：六段式英文（viggle-remake-prompt 定版格式）。
+# 依据：新一采工作流条件节点 QiuRemakeConditioning6Refs.prompt 的 tooltip
+# 明确写「The six-section prompt, used verbatim」——模型原样吃这六段。
+# 中文单段契约已于 2026-12-03 作废。
+#
 # 骨架里的字面串就是 rc_check 的判定依据，两处必须一致。
-ROLE_CARD_TPL = ("<Picture {n}> 是同一个角色的正面、侧面、背面三个全身视角和一处头部特写"
-                 "并排的四视图角色卡，角色卡不作为画面内容，只做参考使用，角色卡——"
-                 "TODO（按第 {n} 张参考图写 5~11 项外观锚点，逗号分隔，每项「名词 + 主色」）")
-REPLACE_TPL = "用 <Picture {n}> 替换参考视频里那个[TODO 源片角色可辨识特征：靠衣着唯一指认]"
-TAIL_TODO = "TODO（场景类型 + 叠加层处理句 + 音频整轨 1:1 保留）"
-ROLE_CARD_MARK_FOR_TEST = "四视图角色卡"
-REPLACE_TPL_PREFIX = "替换参考视频里那个"
-AUDIO_LINE_FOR_TEST = "音频整轨 1:1 保留"
+SUBJECT_TPL = ("<Subject {n}> replaces [TODO the identifiable source character "
+               "(clothing-based), using <Picture {n}>: TODO 5~11 项外观，逗号分隔，"
+               "每项「名词 + 主色」].")
+SUMMARY_TPL = ("[video editing + character replacement] Replace [TODO confirmed targets] "
+               "with [TODO assigned subjects]. Preserve [TODO verified performance, "
+               "framing, cuts, setting, and source audio]. Remove source watermarks, "
+               "channel handles, and account overlays.")
+RETENTION_TPL = ("<Video 1> (source video editing): partially_preserved - "
+                 "preserve [TODO specific source elements]; replace [TODO confirmed "
+                 "appearances]; remove [TODO source overlays].\n"
+                 "{pics}"
+                 "<Subject 1>: fully_preserved - [TODO consistent target identity "
+                 "and clothing-state continuity].")
+PIC_RETENTION_TPL = ("<Picture {n}>: reference - [TODO assigned appearance or actual "
+                     "target-frame function].\n")
+DESCRIPTION_TPL = ("[Shot 1] At 00:00.000, [TODO 构图：景别 / 人物位置 / 朝向 / 姿态动作 / "
+                   "占画面比例]。\n[TODO 后续动作与真实切点；连续镜头只设一个 Shot]")
+SOUND_TPL = ("Retain the source audio from <Video 1>, synchronized with the original "
+             "action.")
+MUSIC_TPL = "Retain any music present in the source soundtrack."
 
-# 骨架固定段（顺序即 rc_check 的检查顺序）：角色卡句 → 替换句 → 收尾句
+# 骨架固定段（顺序即 rc_check 的 R20 检查顺序）
 SECTIONS = [
-    ("role_cards", "每张参考图一句：<Picture N> 是同一个角色的…四视图角色卡——5~11 项外观锚点"),
-    ("replace", "用 <Picture N> 替换参考视频里那个{源片角色可辨识特征}，多角色用逗号串联"),
-    ("tail", "场景类型定性 + 叠加层处理句 + 音频整轨 1:1 保留；有背景图时另加场景锚点句"),
+    ("subject_definitions", "首句定义 <Video 1>；每个替换目标一句 "
+                            "<Subject N> replaces … using <Picture M>: 外观清单"),
+    ("summary", "以 [video editing + character replacement] 开头，写清替换与保留项"),
+    ("retention_analysis", "每张图画 reference；<Video 1> 用 partially_preserved；"
+                          "每个 <Subject N> 用 fully_preserved"),
+    ("detailed_description", "按真实镜头顺序写 [Shot N]，时间从 00:00.000 起"),
+    ("overall_soundscape", "交代沿用源音轨"),
+    ("non_diegetic_music", "交代源片配乐如何处理"),
 ]
 
 QUESTIONS = [
@@ -108,22 +129,42 @@ SEG_BLOCK = """\
 
 
 def skeleton_text(cfg, seg, roles, pending=False):
-    """中文单段骨架。语义处写 TODO，结构处写死——agent 只需填空不必背结构。
+    """六段式英文骨架。语义处写 TODO，结构处写死——agent 只需填空不必背结构。
 
-    格式定版于 h3-ref2va-subject-replace/references/format-spec.md：
-    单段、分号串联、视觉内容不复述。骨架里不写角色名——rc_check 的 R05
-    禁止正文出现角色名，骨架若带名字，填充前就先报假错。
+    格式定版于 viggle-remake-prompt/SKILL.md：六段英文、段名独占一行。
+    骨架里不写角色名——rc_check 的 R05 禁止正文出现角色名，骨架若带名字，
+    填充前就先报假错。
 
     pending=True（建包时 --all-segments 预生成）：此时 role 还没填，不能断定
     「本段不需要生成」，只能写待定——否则填完 role 后骨架里那句断言会误导。
     """
     if not roles:
-        return (f"TODO（{'建包时 role 未填；定下出镜角色后补角色卡句 + 替换句，' if pending else '本段不需要生成；如需生成请先在 replica.json 填 role，'}"
-                f"格式见 h3-ref2va-subject-replace 的 format-spec）\n")
+        return (f"TODO（{'建包时 role 未填；定下出镜角色后补六段式，' if pending else '本段不需要生成；如需生成请先在 replica.json 填 role，'}"
+                f"格式见 viggle-remake-prompt 的 SKILL.md）\n")
 
-    cards = [ROLE_CARD_TPL.format(n=i) for i in range(1, len(roles) + 1)]
-    subs = "，".join(REPLACE_TPL.format(n=i) for i in range(1, len(roles) + 1))
-    return "；".join([*cards, subs, TAIL_TODO]) + "。\n"
+    subjects = "\n".join(SUBJECT_TPL.format(n=i) for i in range(1, len(roles) + 1))
+    pics = "".join(PIC_RETENTION_TPL.format(n=i) for i in range(1, len(roles) + 1))
+    return "\n\n".join([
+        "subject_definitions:",
+        "<Video 1> is [TODO the verified source shot or sequence].",
+        subjects,
+        "",
+        "summary:",
+        SUMMARY_TPL,
+        "",
+        "retention_analysis:",
+        RETENTION_TPL.format(pics=pics),
+        "",
+        "detailed_description:",
+        DESCRIPTION_TPL,
+        "",
+        "overall_soundscape:",
+        SOUND_TPL,
+        "",
+        "non_diegetic_music:",
+        MUSIC_TPL,
+        "",
+    ])
 
 
 def extract_three(src, out_dir, seg_id):
@@ -293,27 +334,33 @@ def selftest():
         }
         (root / "replica.json").write_text(json.dumps(cfg, ensure_ascii=False),
                                            encoding="utf-8")
-        # 用例 1：骨架结构完整且语义处留 TODO
+        # 规则 1：骨架是六段式，段名齐全且顺序正确
         seg = cfg["segments"][0]
         sk = skeleton_text(cfg, seg, ["甲"])
-        # 角色卡句：必须带四视图角色卡标记 + 外观锚点槽
-        assert ROLE_CARD_MARK_FOR_TEST in sk, "骨架缺角色卡句"
-        assert "——" in sk, "角色卡句应留外观锚点槽（—— 之后写锚点）"
-        # 替换句：逐图一句
-        assert sk.count(REPLACE_TPL_PREFIX) == 1, "骨架缺替换句"
-        assert AUDIO_LINE_FOR_TEST in sk, "骨架缺音频句"
-        assert "TODO" in sk, "语义处应留 TODO"
-        assert "<Picture 1>" in sk, "应含角色绑定占位"
-        # 骨架不得出现角色名——否则 rc_check 的 R05 会在填充前先报假错
-        assert "甲" not in sk, "骨架里出现了角色名，会触发 R05 误报"
-        # 骨架不得残留英文六段结构（契约已废弃）
-        for dead in ("subject_definitions:", "retention_analysis:",
+        for name in ("subject_definitions:", "summary:", "retention_analysis:",
+                     "detailed_description:", "overall_soundscape:",
                      "non_diegetic_music:"):
-            assert dead not in sk, f"骨架残留已废弃段 {dead}"
-        # 双角色段的替换句应为两句
+            assert name in sk, f"骨架缺段 {name}"
+        pos = [sk.index(n) for n in ("subject_definitions:", "summary:",
+                                     "retention_analysis:", "detailed_description:",
+                                     "overall_soundscape:", "non_diegetic_music:")]
+        assert pos == sorted(pos), "六段顺序不对"
+        # 规则 2：每张图一句 <Subject N> … using <Picture N>
+        assert sk.count("replaces ") == 1, "单人段应只有一处 Subject 定义"
+        assert "using <Picture 1>" in sk, "缺 <Picture 1> 绑定"
+        # 规则 3：summary 前缀与声音两段的结构写死
+        assert "[video editing + character replacement]" in sk, "summary 缺固定前缀"
+        assert "Retain the source audio from <Video 1>" in sk, "音轨段缺结构"
+        # 规则 4：语义处必须留 TODO，且骨架不得出现角色名（会触发 R05 误报）
+        assert "TODO" in sk, "语义处应留 TODO"
+        assert "甲" not in sk, "骨架里出现了角色名，会触发 R05 误报"
+        # 规则 5：双角色段应有两条 Subject 定义与两行 Picture reference
         sk_dual = skeleton_text(cfg, seg, ["甲", "乙"])
-        assert sk_dual.count(REPLACE_TPL_PREFIX) == 2, "双角色应有两条替换句"
-        assert sk_dual.count(ROLE_CARD_MARK_FOR_TEST) == 2, "双角色应有两份角色卡"
+        assert sk_dual.count("replaces ") == 2, "双角色应有两处 Subject 定义"
+        assert sk_dual.count(": reference - ") == 2, "双角色应有两行 Picture reference"
+        # 规则 6：骨架不得残留中文单段契约的标记
+        for dead in ("角色卡", "音频整轨 1:1 保留", "都参考自"):
+            assert dead not in sk, f"骨架残留已废弃的中文单段标记 {dead}"
         # 用例 2：无角色段明确写出不需要生成，而不是静默产出空壳
         sk2 = skeleton_text(cfg, cfg["segments"][1], [])
         assert "不需要生成" in sk2, "无角色段应写明用原片"
@@ -327,8 +374,9 @@ def selftest():
         rc = run(argparse.Namespace(root=str(root), batch_size=5, only=None,
                                     force=False, dry_run=True))
         assert rc == 2, f"缺参考图应返回 2，实得 {rc}"
-        print("selftest PASS（中文单段骨架：角色卡句+锚点槽 / 替换句逐图一句 / "
-              "音频句 / TODO 占位 / 无英文六段残留 / 无角色段说明 / 缺参考图拦截）")
+        print("selftest PASS（六段式骨架：六段齐全且有序 / Subject 与 Picture 绑定 / "
+              "summary 前缀 / 音轨结构 / TODO 占位 / 无角色名 / 双角色两条定义 / "
+              "无中文单段残留 / 无角色段说明 / 缺参考图拦截）")
         return 0
     finally:
         import shutil

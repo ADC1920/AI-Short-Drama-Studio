@@ -267,11 +267,11 @@ python tools/rv_compile.py <产物目录> --apply
 .
 ├── SKILL.md                 主入口：十段路由、铁律、平台约束、排障、索引（触发示例 72 类）
 ├── references/              28 篇工艺文档，按场景加载
-├── scripts/                 34 个工程脚本，全部带 selftest（技能本体）
+├── scripts/                 33 个工程脚本，全部带 selftest（技能本体）
 ├── tools/                   20 个工艺工具，全部带 selftest（实战沉淀，不参与技能安装）
 ├── examples/demo-multi-ep/  最小多集样例（v2 布局，同时用于兼容回归）
 ├── docs/                    22 份开发导航、工艺规范与调研档
-└── .github/workflows/       CI：34 脚本自检 + 技能体检 + 触发评测 + CLI 契约 + 端到端 + 迁移往返
+└── .github/workflows/       CI：33 脚本自检 + 技能体检 + 触发评测 + CLI 契约 + 端到端 + 迁移往返
 ```
 
 ## `scripts/` 与 `tools/` 的分工
@@ -335,7 +335,6 @@ python tools/rv_compile.py <产物目录> --apply
 | `gen_script.py` | 脚本或文档的版本生成引擎，带命中数校验与回放 | 无 |
 | `fix_table_pagination.py` | docx 分页修复：表格不跨页、表头重复、防孤行 | python-docx |
 | `style_code_blocks.py` | docx 代码块后处理：底纹、左边框、防跨页拆断 | python-docx |
-| `tts_voice.py` | 配音合成：按【角色｜profile_id】标注稿调本地 VoiceStudio 逐段出 mp3，读 studio.json 音色表 | 本地 VoiceStudio 服务（可选） |
 | `task_ledger.py` | 生成任务台账与成本记账：submit/result/cancel 事件、recover 只查不重生成、report 汇总已花与浪费 | 无 |
 | `impact_graph.py` | 改稿影响面依赖图：建「素材→镜→段」索引，query 直接给重出清单并推出成片需重剪 | 无 |
 | `estimate_cost.py` | 成本前置估算：镜数 × 实测单价 + 重试余量，未知档位报错不猜 | 无 |
@@ -405,12 +404,12 @@ python scripts/studio.py check  examples/demo-multi-ep     # 应全部 PASS
 每个脚本都带 `--selftest`，改动后逐个跑一遍（与 CI 同一清单）：
 
 ```bash
-# 技能本体：34 个
+# 技能本体：33 个
 for s in validate_storyboard check_refs check_script init_project make_grid \
          archive_old_docx sync_entity check_double_root check_seams \
          fix_table_pagination qa_batch manifest trim_clips concat_clips \
          gen_script check_scene_plates gen_scene_sheet style_code_blocks \
-         lint_prompt studio short_plan tts_voice estimate_cost task_ledger \
+         lint_prompt studio short_plan estimate_cost task_ledger \
          impact_graph measure_ref review_check review_ledger novel_index \
          check_skill check_contract migrate_storyboard add_toc run_trigger_eval; do
   python "scripts/$s.py" --selftest || echo "FAIL $s"
@@ -426,7 +425,7 @@ CI 在推送到 main 和 PR 时跑六步：
 
 | 步骤 | 检查什么 |
 |---|---|
-| 34 脚本 selftest | 每个脚本的内置断言 |
+| 33 脚本 selftest | 每个脚本的内置断言 |
 | `check_skill.py` | 技能本体：front-matter 白名单、孤儿引用、脚本索引覆盖、死链、长文 TOC、CI YAML 合法性 |
 | `run_trigger_eval.py` | description 与 72 条触发话术自洽（落点非空、文件真实存在、关键词覆盖） |
 | `check_contract.py` | CLI 契约：关键脚本无参必须 exit 2、exit 0/1 时 `--json` 必须可解析 |
