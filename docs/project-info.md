@@ -68,5 +68,5 @@
 | 审查记录机检 | `scripts/review_check.py` | 结论自洽、每条有证据、PROVISIONAL 写明缺口、空壳检测 |
 | 原著结构索引 | `scripts/novel_index.py` | 章节切分、情节点 quote+offset 回查、分集区间、创作词黑名单 |
 | 原著改编职责 | `references/novel-adaptation.md` | 与 onlyshot-drama 切分、能做什么/不能做什么、验收要点 |
-| 人物替换提示词 | **全局技能** `h3-ref2va-subject-replace`（`~/.agents/skills/`，非本仓发布物） | Ref2VA、换人/换背景、中文单段分号串联、加载位≠上传位、映射先确认、场景锚点 5~8 项、群众演员默认保留；**全项目唯一写手**，英文六段已废弃（2026-12-02） |
-| 视频复刻流水线 | `tools/rc_*.py` + `tools/workflows/` | rc_init/plan/check/submit/assemble、`5+17n` 帧档（90–345）、中文单段提示词、四视图模板；换人主干 = `backend.kind="viggle"` 吃技能内置 `first-pass.api.json`（依赖 `ComfyUI-Qiu-Remake-6Refs` + `ComfyUI-Viggle-Remake` + `ComfyUI-ReservedVRAM`）；`local` 后端留给图生视频；旧 YCNodes 换人流已归档 |
+| 人物替换提示词 | **全局技能** `viggle-remake-prompt`（`~/.agents/skills/`，非本仓发布物） | 六段式英文（`subject_definitions`/`summary`/`retention_analysis`/`detailed_description`/`overall_soundscape`/`non_diegetic_music`，段名独占一行）、映射先确认、`<Picture N>` 按 `--references` 实际顺序编号；**全项目唯一写手**，中文单段（`h3-ref2va-subject-replace`）已作废（2026-12-03） |
+| 视频复刻流水线 | **全局技能** `shot-cut-calibrator` + `viggle-first-pass-automation`（`~/.agents/skills/`，非本仓发布物） | 切镜＝`shot_cut.py analyze/regroup/sheet`（24fps 基准、真实切镜逐帧核对、同场景合并 ≤192 帧）；一采＝`swap_project.py init/mapping/cut/accept-cuts/prompt/tick/run/report/review`；输入上限 **192 帧/8 秒**、续跑上下文 17 帧、帧数由源片驱动、输出 0.5MP/32 对齐/24fps；本地单卡 `concurrency=1`。**旧 `tools/rc_*` 管线（`5+17n` 帧档、4 秒下限、中文单段提示词）已于 2026-12-03 全部移除**，回滚点 `git tag pre-rc-purge-20261203` |

@@ -6,7 +6,7 @@
 |---|---|---|
 | 来源 | 技能本体，随 SKILL.md 发布 | 真实生产线上沉淀的工具 |
 | 定位 | 通用能力，覆盖十段路由 | 具体工艺线的机检与生成 |
-| 形态 | 34 个脚本，`--json` + 退出码契约 | 26 个脚本，`--selftest` + 干跑默认 |
+| 形态 | 34 个脚本，`--json` + 退出码契约 | 20 个脚本，`--selftest` + 干跑默认 |
 | 集成 | `studio.py check` 串联 | 独立调用，不依赖技能本体 |
 
 ## 命名规则（重要）
@@ -22,7 +22,7 @@
 
 其余同名脚本同理：`biz_manifest.py` 记生成清单（含场景 state），`scripts/manifest.py` 是技能侧清单；`biz_lint_prompt.py` 带走秀线专属的步态锁与运镜三参数检查，`scripts/lint_prompt.py` 是通用词层检查。
 
-## 三个工具族
+## 两个工具族
 
 ### 一、视频反推（`rv_*`，6 个，2026-11-30 新增）
 
@@ -48,90 +48,7 @@ python tools/rv_compile.py <产物目录> --apply         # 编译
 
 依赖：`ffmpeg`/`ffprobe`；`pip install scenedetect` 启用默认切点引擎（未装时可用 `--engine ffmpeg`）。
 
-### 二、视频复刻（`rc_*`，7 个 · 2026-11-30 新增）
-
-把一条视频按段**重新生成**（换人/换风格）再拼回成片。与 `rv_*` 的区别：反推的终点是文本，复刻的终点是视频；但两者共用同一套切分与 ffprobe 底座。
-
-| 脚本 | 段 | 做什么 |
-|---|---|---|
-| `rc_init.py` | 01 建项目 | 任意视频自动切段、算 H3 帧数档位、建目录骨架、写 `replica.json` |
-| `rc_plan.py` | 02 出任务单 | 按段抽首/中/尾三帧、写六段式提示词骨架、分批交 agent 填写 |
-| `rc_check.py` | 03 机检 | 六段齐全与段序/Subject 与 Picture 绑定/外观 5~11 项/Shot 与时间/禁用串，`errors 0` 才放行 |
-| `rc_submit.py` | 04 提交 | 五后端统一调度：RunningHub / 晨羽 / ZZAI / 本地 ComfyUI / **viggle（换人主线）** |
-| `rc_assemble.py` | 05 组装 | 裁补帧尾巴 → 统一尺寸 → 拼接 → 重计时 → 换原音轨 → 出对比片 |
-| `rc_common.py` | 底座 | 配置加载、帧数补齐规则、路径解析 |
-| `replica.example.json` | 模板 | 配置全字段说明；复制成 `replica.json` 后按项目改 |
-
-配套资源：
-
-| 路径 | 内容 |
-|---|---|
-| `workflows/` | 图生视频工作流 + 本地后端配置样例；换人工作流已迁至技能内置（见下） |
-| `workflows/replica.local.example.json` | 三份可直接复制的 `local` 后端配置（含换人工作流的完整节点映射） |
-| `人物四视图提示词.txt` | 建包时复制进 `角色替换参考图/` 的四视图生图模板 |
-
-**`提示词/NNN.txt` 的写法以 viggle-remake-prompt 技能为准**（六段式英文）：
-
-- 技能落点：全局技能根 `~/.agents/skills/viggle-remake-prompt`
-- 依据：新一采工作流条件节点 `QiuRemakeConditioning6Refs.prompt` 的 tooltip 明确写
-  「The six-section prompt, used verbatim」——模型原样吃这六段
-- 六段顺序固定：`subject_definitions` → `summary` → `retention_analysis` →
-  `detailed_description` → `overall_soundscape` → `non_diegetic_music`，段名独占一行
-- `subject_definitions`：首句定义 `<Video 1>`；每个替换目标一句
-  `<Subject N> replaces … using <Picture M>: 外观1, 外观2, …`（5~11 项）
-- `summary`：必须以 `[video editing + character replacement]` 开头
-- `retention_analysis`：每张图 `reference`；`<Video 1>` 用 `partially_preserved`；
-  每个 `<Subject N>` 用 `fully_preserved`
-- `detailed_description`：按真实镜头顺序写 `[Shot N]`，时间从 `00:00.000` 起
-- `overall_soundscape` / `non_diegetic_music`：交代源音轨与配乐的处理
-
-**两条硬规则**（`rc_check` 会拦）：外观清单必须 5~11 项，每项「名词 + 主色」；分辨率/帧率/时长/帧数/否定句一律不写，模型看得到 `<Video 1>` 本身（时间戳例外——`detailed_description` 要求按 `00:00.000` 标时间）。
-
-**视频换人/复刻一律走 `backend.kind = "viggle"`（2026-12-03 起）**：
-
-```json
-"backend": {
-  "kind": "viggle",
-  "workflow": "~/.agents/skills/viggle-first-pass-automation/assets/first-pass.api.json"
-}
-```
-
-工作流与 `workflow-profile.json` 都在技能 `assets/` 下，不需写 `nodes`/`frames_unit`/`refs`，
-节点号从 profile 读。旧的 `h3-character-replace*.json`（YCNodes 体系）已归档到
-`workflows/归档-ycnodes-20261203/`，不再使用。帧数档位同时由 `22+17n`(≤362) 改为
-`5+17n` 且 90~345，与 `QiuRemakeConditioning6Refs.frames` 签名一致。
-
-> **已废弃**：中文单段 · 分号串联（角色卡句 → 替换句 → 叠加层句 → 音频句）自 2026-12-03 起不再接受。它与新工作流 `prompt` 字段要求的六段式正好相反，`rc_check` 会判缺段并打回。同一批素材只保留一条写提示词的路。
-
-```bash
-python tools/rc_init.py <视频>                  # 建项目：切段 + 骨架
-# 填 replica.json 的 segments[].role（谁出镜），把参考图放进 角色替换参考图/
-python tools/rc_plan.py <项目>                  # 出任务单与提示词骨架
-# agent 看证据帧填 提示词/NNN.txt
-python tools/rc_check.py <项目>                 # 必须 errors 0
-python tools/rc_submit.py <项目> submit 001 002 # 生成指定段（--all 全量）
-python tools/rc_assemble.py <项目> --apply      # 组装成片（默认 dry-run）
-```
-
-**组装三档**（迭代交付用 auto，最终成片用 require-all）：
-
-| 选项 | 行为 |
-|---|---|
-| 默认（auto） | 有哪段拼哪段，跳过的段在输出里列出；文件名带 `_partial<已拼>of<总数>` |
-| `--require-all` | 每段都必须有文件，缺一段即停——防止漏段被静默拼掉 |
-| `--only-generated` | 只拼已生成的段，不含原片段——预览替换效果用 |
-
-**三条硬约束**（写进代码，不是建议）：
-
-1. **帧数档位**：提交给生成模型的帧数必须落在 `5+17n` 且 ≥90（90/107/124/…/345）。源码每段保留原始帧数，多出的补帧尾巴在组装时裁掉。超出 345 帧的长镜头在 `rc_init` 阶段按 `--max-frames` 均分，均分段标 `split=true`——报告里会写明哪些边界不是画面切点。
-2. **分段不短于 4 秒**：`rc_init` 把短于 4 秒（`RC.MIN_SEG_SEC`，按 `ceil(4×fps)` 换算成帧）的镜头向后并入相邻段；按 `--max-frames` 均分会跌破 4 秒的镜头**整段保留**（如 6~7.9 秒镜头不做 3+3 切）。`--min-sec` 只能上调不能下调；`replica.json` 写入 `min_seg_sec`，`rc_check` 的 R19 按它逐段机检，未声明时只 WARN 不假装查过。
-3. **生成帧率与源片帧率分离**：`replica.json` 的 `fps` 是**生成帧率**（默认 `RC.GEN_FPS = 24`，即 H3 工作流 `VHS_LoadVideoFFmpeg.force_rate` / `VHS_VideoCombine.frame_rate` 的原生值），源片真实帧率只记在 `source.fps`。源片不是 24fps（含 VFR、23.976）时 `rc_init` **自动转一条 24fps 中间片**再切段，中间片帧数守恒 ±1 帧。这是 4 秒下限在高帧率源片下仍能成立的前提：120fps 源片按源片帧率换算 4 秒是 480 帧（超 345 上限），按 24fps 只有 96 帧。生成帧率超过 `RC.max_gen_fps()`（= 345/4 = 86.25fps）时数学上无解，`rc_init` 直接 exit 2。
-4. **缺段即停**：组装时不跳过、不拿别的段凑；某段帧数少于原始帧数直接报错（不补帧）。
-5. **密钥不进配置**：只从 `api_key*.txt` 或环境变量读，`replica.json` 里只写文件名。
-
-依赖：`ffmpeg`/`ffprobe`。`rc_init` 的自动切段复用 `rv_split`，`pip install scenedetect` 效果更好（未装时自动退到整片一段并留痕）。
-
-### 三、工艺线工具（`biz_*` + `fit_table_columns`，14 个）
+### 二、工艺线工具（`biz_*` + `fit_table_columns`，14 个）
 
 | 脚本 | 用途 |
 |---|---|
@@ -150,6 +67,27 @@ python tools/rc_assemble.py <项目> --apply      # 组装成片（默认 dry-ru
 | `fit_table_columns.py` | docx 表格列宽按内容重排 |
 | `biz_check_double_root.py` | 技能双根核对与补链 |
 
+## 视频复刻：不在本目录
+
+**2026-12-03 起，视频复刻/人物替换一律走外部技能，本目录不再承载任何复刻管线。**
+
+原 `rc_*` 六脚本（`rc_init` / `rc_plan` / `rc_check` / `rc_submit` / `rc_assemble` / `rc_common`）与两个 `replica*.example.json` 配置样例已全部移除，回滚点 `git tag pre-rc-purge-20261203`。
+
+新工作流由两个全局技能组成，均落 `~/.agents/skills/`，不属本仓发布物：
+
+| 技能 | 职责 |
+|---|---|
+| `shot-cut-calibrator` | 切镜：`analyze` 出真实切点、`regroup` 同场景合并（≤192 帧/8s）、`sheet` 出分镜图 |
+| `viggle-first-pass-automation` | 一采：`swap_project.py` 建项目、登记映射、切切片、写提示词、提交生成、审核 |
+
+提示词写手：`viggle-remake-prompt`（六段式英文，段名独占一行）。
+
+**分工原因**：旧管线把切镜、提示词、提交、组装串在一个 Python 工程里，各段的硬约束（4 秒下限 / `5+17n` 帧档 / 中文单段提示词）与 viggle 一采的实际要求（192 帧/8s 输入上限 / 源片帧数驱动 / 六段式英文）互相冲突，且切镜检测阈值在本片这类软转场素材上几乎全漏。新工作流把「确定性切镜」与「生成流程」分成两个可独立升级的技能，不再在一个仓库里同时维护两套矛盾口径。
+
+### 留存资产
+
+`tools/人物四视图提示词.txt` —— 四视图角色设计图模板（4K / 16:9 / 纯白棚拍 / 正 3/4 头部大特写 + 正 / 左 / 背三个全身视角 + 反向提示词）。旧 `rc_init` 建包时把它复制进项目的 `角色替换参考图/`；现在没有建包脚本了，**由使用者手工复制到工作目录**，用于「只有一张肖像 → 生成四视图基线 → 再喂 viggle 一采」。viggle 技能不自带等价模板，故本文件保留。
+
 ## 通用约定
 
 - **默认干跑**：写盘类工具不加 `--apply` 只打印计划
@@ -163,7 +101,7 @@ python tools/rc_assemble.py <项目> --apply      # 组装成片（默认 dry-ru
 for f in tools/*.py; do python "$f" --selftest; done
 ```
 
-2026-11-30 实测：26 个工具中 25 个 PASS。`biz_check_script.py --selftest` 依赖特定分镜脚本样本，在无样本环境下报「未找到分镜脚本」属已知行为，非缺陷。新增的 6 个 `rc_*` 全部通过；`replica.example.json` 是配置模板不是脚本，不参与自检。
+2026-12-03 实测（rc_* 清理后）：20 个工具。`biz_check_script.py --selftest` 依赖特定分镜脚本样本，在无样本环境下报「未找到分镜脚本」属已知行为，非缺陷。
 
 ## 与技能本体的关系
 
