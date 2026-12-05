@@ -217,12 +217,13 @@ def main():
     if args.assets:
         assets_dir = Path(args.assets)
     elif args.project:
-        # 素材目录候选：v3 七目录用 03_assets/，v2 用 素材/
-        assets_dir = Path(args.project) / "03_assets"
-        if not assets_dir.is_dir():
-            assets_dir = Path(args.project) / "素材"
-        if not assets_dir.is_dir():
-            assets_dir = Path(args.project)
+        # 素材目录候选：v3 带序 05_资产/ → 无序号 资产/ → 旧英文 03_assets/ → v2 素材/
+        assets_dir = Path(args.project)
+        for cand in ("05_资产", "资产", "03_assets", "素材"):
+            d = Path(args.project) / cand
+            if d.is_dir():
+                assets_dir = d
+                break
     else:
         ap.print_help()
         return 2

@@ -78,12 +78,13 @@ def episode_units(root: Path):
                 out.append({"label": d.name, "dir": d,
                             "shots": d if is_v3 else d / "分镜"})
 
-    scan(root / "05_shots", True)
+    scan(root / "07_分镜", True)   # v3 带序中文七目录
+    scan(root / "分镜", True)     # v3 无序号中文
+    scan(root / "05_shots", True)  # v3 旧英文七目录
     scan(root, False)          # v2 布局：根下 第N集/
-    if not out and (root / "05_shots").is_dir():
-        out.append({"label": "single", "dir": root, "shots": root / "05_shots"})
-    if not out and (root / "分镜").is_dir():
-        out.append({"label": "single", "dir": root, "shots": root / "分镜"})
+    for cand in (root / "07_分镜", root / "分镜", root / "05_shots"):
+        if not out and cand.is_dir():
+            out.append({"label": "single", "dir": root, "shots": cand})
     return out
 
 
@@ -136,9 +137,13 @@ def load_manifest(unit_dir: Path, shots_dir: Path = None):
 
 
 def collect_assets(root: Path):
-    """素材名 -> 相对路径。v3 用 03_assets/，v2 用 素材/。"""
+    """素材名 -> 相对路径。v3 中文用 资产/，旧英文 03_assets/，v2 用 素材/。"""
     out = {}
-    d = root / "03_assets"
+    d = root / "05_资产"
+    if not d.is_dir():
+        d = root / "资产"
+    if not d.is_dir():
+        d = root / "03_assets"
     if not d.is_dir():
         d = root / "素材"
     if not d.is_dir():

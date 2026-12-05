@@ -1,0 +1,28 @@
+subject_definitions:
+<Picture 1> is the four-view character sheet of A, a British teenage boy: top is his facial close-up, below from left to right are the full-body front view, the full-body right-side view and the full-body back view. Every face shot of A must call A's facial close-up.
+<Picture 2> is the four-view character sheet of B, a British teenage girl: top is her facial close-up, below from left to right are the full-body front view, the full-body right-side view and the full-body back view. Every face shot of B must call B's facial close-up.
+<Picture 3> is the skate park scene reference, defining the color tone and lighting texture for the whole film. There is always a light breeze moving through the location.
+
+summary:
+[video generation] B steps off her skateboard and walks toward A. A, startled, tries to leave but is stopped by her voice. B asks whether he was here yesterday. A admits it awkwardly.
+
+retention_analysis:
+<Picture 1>: reference - assigned appearance for A, four-view character sheet; only A's facial close-up is used for face shots.
+<Picture 2>: reference - assigned appearance for B, four-view character sheet; only B's facial close-up is used for face shots.
+<Picture 3>: reference - skate park environment, guiding color tone and lighting texture; the light breeze continues.
+<Subject A>: fully_preserved - consistent British teenage boy identity; his body language shifts from startled to flustered, eyes avoiding direct contact.
+<Subject B>: fully_preserved - consistent British teenage girl identity; she keeps a calm, faintly amused air of holding the upper hand.
+
+detailed_description:
+[Shot 1] At 0:00.000, medium shot of B stepping off her skateboard, letting it roll to a stop with one foot, then walking toward A with an easy stride, loose clothing moving in the breeze.
+[Shot 2] At 0:02.000, close shot of A's face as he notices her approaching: eyes flick sideways, weight shifts backward, he takes half a step as if to leave.
+[Shot 3] At 0:04.000, wide shot from A's side: B raises one hand and calls out to stop him. A freezes mid-step, shoulders tense.
+[Shot 4] At 0:06.000, two-shot at medium close distance: B asks her question with a level, curious gaze; A cannot meet her eyes, chin dipping, one hand rubbing the back of his neck as he nods an admission.
+
+The clip runs continuously to 0:08.000 and holds to the final frame without additional cuts.
+
+overall_soundscape:
+Skateboard rolling away and clicking to a halt, wind through the park, footsteps on concrete, B's voice carrying clearly across the open space, A's hesitant reply. Dialogue in English.
+
+non_diegetic_music:
+None. Keep the scene naturalistic.

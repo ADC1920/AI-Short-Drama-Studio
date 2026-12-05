@@ -1,0 +1,28 @@
+subject_definitions:
+<Picture 1> is the four-view character sheet of A, a British teenage boy: top is his facial close-up, below from left to right are the full-body front view, the full-body right-side view and the full-body back view. Every face shot of A must call A's facial close-up.
+<Picture 2> is the four-view character sheet of B, a British teenage girl: top is her facial close-up, below from left to right are the full-body front view, the full-body right-side view and the full-body back view. Every face shot of B must call B's facial close-up.
+<Picture 3> is the skate park scene reference, defining the color tone and lighting texture for the whole film. There is always a light breeze moving through the location.
+
+summary:
+[video generation] A British teenage boy walks past a skate park and sees a British teenage girl landing skate tricks. He stops, watching her with open admiration. She suddenly halts, senses she is being watched, and turns to look. Caught staring, he panics and pretends to look elsewhere.
+
+retention_analysis:
+<Picture 1>: reference - assigned appearance for A, shown as a four-view character sheet on a plain background; only A's facial close-up is used for face shots.
+<Picture 2>: reference - assigned appearance for B, shown as a four-view character sheet on a plain background; only B's facial close-up is used for face shots.
+<Picture 3>: reference - skate park environment, guiding color tone and lighting texture; the light breeze runs through the whole film.
+<Subject A>: fully_preserved - consistent British teenage boy identity across all shots, matching the reference appearance without restyling.
+<Subject B>: fully_preserved - consistent British teenage girl identity across all shots, matching the reference appearance without restyling; she keeps a faint air of holding the upper hand over A throughout.
+
+detailed_description:
+[Shot 1] At 0:00.000, wide shot of the skate park in soft daylight: low contrast, desaturated, a light breeze stirring dust and the edges of the ramp. B rolls in from the right side of frame on her skateboard, body low and balanced, then pops a clean kickflip.
+[Shot 2] At 0:02.000, medium shot of B landing smoothly, hair and loose clothing catching the breeze, a small confident smile as she rides out. Slow motion on the airborne moment only.
+[Shot 3] At 0:04.000, over-shoulder shot from behind A in the left foreground: A has stopped walking, half-turned toward her, eyes tracking B with clear admiration. A stands still at the edge of the park.
+[Shot 4] At 0:06.000, close shot of B as she suddenly brakes, board tilting, and turns her head toward A's direction, sensing someone watching.
+
+The clip runs continuously to 0:08.000 and holds to the final frame without additional cuts.
+
+overall_soundscape:
+Skateboard wheels rolling over concrete with a gritty rumble, the soft hiss of wind through the park, distant traffic and birds, the light clack of the board popping and landing. No dialogue in this segment.
+
+non_diegetic_music:
+None. Keep the scene naturalistic with no added score.

@@ -1,0 +1,28 @@
+subject_definitions:
+<Picture 1> is the four-view character sheet of A, a British teenage boy: top is his facial close-up, below from left to right are the full-body front view, the full-body right-side view and the full-body back view. Every face shot of A must call A's facial close-up.
+<Picture 2> is the four-view character sheet of B, a British teenage girl: top is her facial close-up, below from left to right are the full-body front view, the full-body right-side view and the full-body back view. Every face shot of B must call B's facial close-up.
+<Picture 3> is the skate park scene reference, defining the color tone and lighting texture for the whole film. There is always a light breeze moving through the location.
+
+summary:
+[video generation] A repeats his agreement while backing away, turns and walks straight into a utility pole, bends over holding his head, then waves goodbye to B. B stays where she is, smiling as she watches him go.
+
+retention_analysis:
+<Picture 1>: reference - assigned appearance for A, four-view character sheet; only A's facial close-up is used for face shots.
+<Picture 2>: reference - assigned appearance for B, four-view character sheet; only B's facial close-up is used for face shots.
+<Picture 3>: reference - skate park environment, guiding color tone and lighting texture; the light breeze continues.
+<Subject A>: fully_preserved - consistent British teenage boy identity across the stumble, the rub of his head, and the embarrassed backward wave.
+<Subject B>: fully_preserved - consistent British teenage girl identity; she remains standing, relaxed, watching him with an amused smile.
+
+detailed_description:
+[Shot 1] At 0:00.000, medium shot of A walking backward away from B, repeating his agreement with a quick nod, one hand raised in a loose gesture.
+[Shot 2] At 0:01.646, wide shot as A turns forward and walks directly into a utility pole, his head and shoulder meeting the pole with a small jolt, body stopping short.
+[Shot 3] At 0:03.292, medium close shot of A doubled over slightly, both hands pressed to the top of his head, eyes squeezed shut, then opening one eye and glancing back toward B.
+[Shot 4] At 0:04.937, wide shot of A waving awkwardly over his shoulder as he continues away; in the background B stands beside her skateboard, arms loose, smiling after him.
+
+The clip runs continuously to 0:06.583 and holds to the final frame without additional cuts.
+
+overall_soundscape:
+Footsteps on concrete, the dull thud of the pole impact, a short breath of pain, wind through the park, distant traffic. No dialogue in this segment beyond A's murmured agreement.
+
+non_diegetic_music:
+None.

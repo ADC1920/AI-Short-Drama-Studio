@@ -394,6 +394,8 @@ metadata:
 | `references/publish-ops.md` | 成片上线前后；三平台差异、字幕与封面参数、情绪调色起步值、发布前六查、发布后三指标与归因顺序、迭代纪律 |
 | `references/review-rubric.md` | 审片/审稿/退回修改前；27 条审查规则（剧本/资产/分镜/提示词/成片）、四档结论、审查记录格式 |
 | `references/novel-adaptation.md` | 长篇小说改短剧时；原著结构提取、分集章节区间、与 onlyshot-drama 的职责切分 |
+| `references/episode-ledger.md` | 建集级账本 `_ledger.json` 时；字段设计（含 `adopted` 采用层）、17 帧对齐与 15 秒安全上限实测、Ref2VA 八项验收、与复刻流 `project.json` 的语义差异 |
+| `references/segment-review.md` | 管分段视频与逐段审核时；`视频段/段NN_vNNN.mp4` 命名、首帧候选制、双轨审核（逐段+整片）、废弃只移不删、四个执行层脚本落点（配 `ledger_check`/`cleanup_guard`/`input_freeze`/`archive_history`） |
 | `scripts/validate_storyboard.py` | 宫格分镜 JSON 产出后机检（数量/词数/字符上限/必含排除词/禁用句式/编号重复/否定词根·并列主体·抽象形态告警）；门日志 `--stats` 汇总「哪道检查最常响」 |
 | `scripts/make_grid.py` | 本地拼宫格（4/6/9/25：`--cols 2/3/5`），替代在线拼图工具 |
 | `scripts/check_refs.py` | 素材与引用核对：@引用名 vs `03_assets/`（v2 回退 `素材/`）文件名——断链引用（Error）/ 待补标注（Warning）/ 闲置素材（Warning）；`--bindings` 多素材绑定自检 |
@@ -426,6 +428,10 @@ metadata:
 | `scripts/add_toc.py` | 维护脚本：给 >100 行的 reference 批量补顶部目录（幂等、`--dry-run` 预演），配套官方「长文应给 TOC」要求 |
 | `scripts/run_trigger_eval.py` | 触发评测：检验 description 与触发话术是否自洽——话术落点非空、落点文件真实存在、话术不重复、description 覆盖话术用到的关键词；离线档免模型，`--live` 需 claude CLI（缺通道明确报错不假绿） |
 | `scripts/check_contract.py` | CLI 契约机检：I1 关键脚本无参必须 exit 2（防假绿）、I2 exit 0/1 时 `--json` 必须可解析；把 `references/cli-contract.md` 的约定变成 CI 可跑的断言 |
+| `scripts/ledger_check.py` | **集级账本机检**：`_ledger.json` 八条判据 L1–L8——帧与时长自洽、`actual_frames≤345`、`current` 在版本链且 sha256 匹配、`adopted` 必须指向 `approve` 版本、`gate=approved` 必须有 adopted、首帧存在、`archived` 不得留在 `视频段/`。补上「账本写了没人读」的执行层缺口 |
+| `scripts/cleanup_guard.py` | **废弃区清理自保**：C1–C5。核心不是删得更狠而是**该停手时停手**——废弃区有文件却一个都找不到账本记录时判定「引用集算错」并拒绝执行；可清理文件只移到 `_cleanup_held/` 不删除 |
+| `scripts/input_freeze.py` | **输入快照冻结**：`freeze` 记下每镜引用的资产 sha256，`check` 在提交前比对——资产被改动/缺失/新增都会报出并退出非零，防「生成过程中资产被换掉导致产物与账本对不上」 |
+| `scripts/archive_history.py` | **文档归档**：修订前把旧版复制进 `02_项目文档/history/`，每类型上限 10 条、内容与上一版相同则跳过；超额淘汰移到 `_pruned/` 不删除。补上「旧版移 history」一直是纸面规定的问题 |
 
 ## 更新记录
 

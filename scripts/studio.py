@@ -14,22 +14,25 @@
     python studio.py board <项目目录> [--out 看板.html]
     python studio.py selftest
 
-项目结构（新七目录；旧多集目录仍可读）:
+项目结构（新七目录用中文名；旧英文名与旧多集目录仍可读）:
     <项目>/
       studio.json              项目配置（仅手填项，进度实时扫盘）
-      00_project/              brief.md / project-status.md / routing.md / history/
-      00_inbox/                用户上传资料登记
-      01_story/                synopsis.md / characters.md / worldbuilding.md / 第N集/treatment.md
-      02_script/第N集/剧本.md
-      03_assets/               角色/场景/道具参考图，文件名 = @引用名（根级全剧共用）
-      04_performance/第N集/    acting-vNN.md
-      05_shots/第N集/          sb.json / 定稿图 / _manifest.json / 视频段/ / 成片/
-      06_prompts/第N集/        cinedance-vNN.md
+      项目文档/                brief.md / project-status.md / routing.md / history/
+      原始素材投放区/                  用户上传资料登记
+      故事/                    synopsis.md / characters.md / worldbuilding.md / 第N集/treatment.md
+      剧本/第N集/剧本.md
+      资产/                    角色/场景/道具参考图，文件名 = @引用名（根级全剧共用）
+      表演/第N集/              acting-vNN.md
+      分镜/第N集/              sb.json / 定稿图 / _manifest.json / 视频段/ / 成片/
+      提示词/第N集/            cinedance-vNN.md
       场景板/                  场景单数据与图
 
 布局兼容（ponytail: 老项目不迁移，扫盘时自动判别；当最后一个 v2 项目迁走后
 可删 detect_layout 的 v2 分支）:
     <项目>/第N集/{剧本.md,分镜/,成片/} + 素材/ + 场景板/
+
+英文名兼容（2026-12-05 中文目录改造）：LAYOUT_V3_EN 为旧名映射，磁盘上存在
+英文目录时自动使用英文名，新建项目一律用中文名。
 
 退出码: 0=正常/检查通过, 1=检查有失败, 2=用法/路径错误
 """
@@ -94,8 +97,22 @@ STAGE_NAMES = {
 # v2 五工位名（旧项目看板与话术仍用这些词）
 V2_STAGE_NAMES = ("剧本台", "角色与场景台", "分镜台", "出片台", "后期台")
 
-# 七目录布局：阶段 → 目录（相对项目根）
+# 七目录布局：阶段 → 目录（相对项目根）。中文名 + 序号，2026-12-05 起新建项目用这套。
+# 序号与十段路由对齐：01 概念/02 角色/03 世界观 共用「故事」、04 分场 05 剧本共用「剧本」、
+# 06 资产、07 表演、08 分镜提示词 共用「分镜」「提示词」、09/10 出片发布。
 LAYOUT_V3 = {
+    "project": "02_项目文档",
+    "inbox": "01_原始素材投放区",
+    "story": "03_故事",
+    "script": "04_剧本",
+    "assets": "05_资产",
+    "performance": "06_表演",
+    "shots": "07_分镜",
+    "prompts": "08_提示词",
+    "plates": "09_场景板",
+}
+# 旧英文目录名：磁盘上存在时沿用，保证老项目不被误判与漏读。
+LAYOUT_V3_EN = {
     "project": "00_project",
     "inbox": "00_inbox",
     "story": "01_story",
@@ -106,8 +123,45 @@ LAYOUT_V3 = {
     "prompts": "06_prompts",
     "plates": "场景板",
 }
+# 旧中文带序名（2026-12-05 首版，00/00 重复序号）：磁盘存在时沿用，避免刚建的项目失效
+LAYOUT_V3_CN_DUP00 = {
+    "project": "00_项目文档",
+    "inbox": "00_原始素材投放区",
+    "story": "01_故事",
+    "script": "02_剧本",
+    "assets": "03_资产",
+    "performance": "04_表演",
+    "shots": "05_分镜",
+    "prompts": "06_提示词",
+    "plates": "07_场景板",
+}
+# 无序号中文名（2026-12-05 首版改造）：磁盘存在时同样沿用
+LAYOUT_V3_CN_PLAIN = {
+    "project": "项目文档",
+    "inbox": "原始素材投放区",
+    "story": "故事",
+    "script": "剧本",
+    "assets": "资产",
+    "performance": "表演",
+    "shots": "分镜",
+    "prompts": "提示词",
+    "plates": "场景板",
+}
 # v2 布局回退路径：素材目录与集目录都挂在根上
 LAYOUT_V2 = {"assets": "素材", "plates": "场景板"}
+
+
+def resolve_layout(root: Path, cfg=None):
+    """按磁盘实况解析目录名：新带序 > 旧带序(00重复) > 无序号中文 > 旧英文（老项目零迁移）。
+
+    规则：任一端点目录（项目文档系 或 剧本系）存在即认定该套命名。
+    多套都存在时按上述优先级取第一套，不混读。
+    """
+    candidates = (LAYOUT_V3, LAYOUT_V3_CN_DUP00, LAYOUT_V3_CN_PLAIN, LAYOUT_V3_EN)
+    for names in candidates:
+        if (root / names["project"]).is_dir() or (root / names["script"]).is_dir():
+            return dict(names)
+    return dict(LAYOUT_V3)
 
 
 def now():
@@ -118,7 +172,7 @@ def detect_layout(root: Path, cfg=None):
     """判项目布局：v3=七目录，v2=旧多集目录。
 
     判据顺序：studio.json 的 schema 字段（v2 项目显式落 v2）→ layout 字段
-    （新项目建时写明）→ 磁盘特征（有 00_project/ 或 02_script/ 即 v3）。
+    （新项目建时写明）→ 磁盘特征（中文或英文七目录任一存在即 v3）。
     """
     cfg = cfg or {}
     if int(cfg.get("schema") or 0) <= 2:
@@ -126,7 +180,8 @@ def detect_layout(root: Path, cfg=None):
     layout = cfg.get("layout")
     if layout in ("v3", "v2"):
         return layout
-    if (root / "00_project").is_dir() or (root / "02_script").is_dir():
+    names = resolve_layout(root, cfg)
+    if (root / names["project"]).is_dir() or (root / names["script"]).is_dir():
         return "v3"
     return "v2"
 
@@ -134,9 +189,10 @@ def detect_layout(root: Path, cfg=None):
 def layout_paths(root: Path, cfg=None):
     """返回本项目实际使用的目录路径表（v3 七目录或 v2 回退）。"""
     if detect_layout(root, cfg) == "v3":
-        return {k: root / v for k, v in LAYOUT_V3.items()}
-    return {"inbox": root / "00_inbox",
-            "project": root / "00_project",
+        names = resolve_layout(root, cfg)
+        return {k: root / v for k, v in names.items()}
+    return {"inbox": root / "01_原始素材投放区",
+            "project": root / "02_项目文档" if (root / "02_项目文档").is_dir() else root / "02_项目文档",
             "assets": root / LAYOUT_V2["assets"],
             "plates": root / LAYOUT_V2["plates"]}
 
@@ -159,7 +215,7 @@ def episode_nums(root: Path, cfg=None):
     """
     nums = {n for n, _ in episode_dirs(root)}
     if detect_layout(root, cfg) == "v3":
-        nums |= {n for n, _ in episode_dirs(root / LAYOUT_V3["script"])}
+        nums |= {n for n, _ in episode_dirs(root / resolve_layout(root, cfg)["script"])}
     return sorted(nums)
 
 
@@ -170,12 +226,13 @@ def unit_dirs(root: Path, cfg, num):
     下游代码只认 has-mapping，不必分支。
     """
     if detect_layout(root, cfg) == "v3":
+        names = resolve_layout(root, cfg)
         return {
-            "story": root / LAYOUT_V3["story"] / f"第{num}集",
-            "script": root / LAYOUT_V3["script"] / f"第{num}集",
-            "performance": root / LAYOUT_V3["performance"] / f"第{num}集",
-            "shots": root / LAYOUT_V3["shots"] / f"第{num}集",
-            "prompts": root / LAYOUT_V3["prompts"] / f"第{num}集",
+            "story": root / names["story"] / f"第{num}集",
+            "script": root / names["script"] / f"第{num}集",
+            "performance": root / names["performance"] / f"第{num}集",
+            "shots": root / names["shots"] / f"第{num}集",
+            "prompts": root / names["prompts"] / f"第{num}集",
         }
     old = root / f"第{num}集"
     return {"story": old, "script": old, "performance": old,
@@ -189,14 +246,15 @@ def units(root: Path, cfg):
     """
     if (cfg.get("form") or "drama") == "short":
         if detect_layout(root, cfg) == "v3":
-            sp = root / LAYOUT_V3["script"]
+            names = resolve_layout(root, cfg)
+            sp = root / names["script"]
             return [{"label": "本片", "num": 1, "dir": sp,
                      "script": sp / SCRIPT_NAMES["short"],
-                     "story": root / LAYOUT_V3["story"],
-                     "performance": root / LAYOUT_V3["performance"],
-                     "shots": root / LAYOUT_V3["shots"],
-                     "prompts": root / LAYOUT_V3["prompts"],
-                     "sbd": root / LAYOUT_V3["shots"]}]
+                     "story": root / names["story"],
+                     "performance": root / names["performance"],
+                     "shots": root / names["shots"],
+                     "prompts": root / names["prompts"],
+                     "sbd": root / names["shots"]}]
         return [{"label": "本片", "num": 1, "dir": root,
                  "script": root / SCRIPT_NAMES["short"],
                  "story": root, "performance": root,
@@ -272,16 +330,16 @@ def storyboard_jsons(shots: Path):
 def short_storyboard_root(root: Path, cfg=None):
     """短视频：分镜目录直接挂在项目根或 05_shots/，且分镜表通常写在 脚本.md 里。"""
     out = []
-    dirs = [root / "分镜"]
+    dirs = [root / "07_分镜"]
     if detect_layout(root, cfg) == "v3":
-        dirs.append(root / LAYOUT_V3["shots"])
+        dirs.append(root / resolve_layout(root, cfg)["shots"])
     for d in dirs:
         if d.is_dir():
             out += [p for p in d.glob("*.json") if p.name != "_manifest.json"]
             out += [p for p in d.glob("*.md")]
     script = root / SCRIPT_NAMES["short"]
     if not script.is_file() and detect_layout(root, cfg) == "v3":
-        script = root / LAYOUT_V3["script"] / SCRIPT_NAMES["short"]
+        script = root / resolve_layout(root, cfg)["script"] / SCRIPT_NAMES["short"]
     if script.is_file():
         try:
             text = script.read_text(encoding="utf-8", errors="ignore")
@@ -332,7 +390,9 @@ def fmt_time(ts):
 
 
 def publish_files(root: Path):
-    d = root / "发布"
+    d = root / "10_发布"
+    if not d.is_dir():
+        d = root / "发布"
     return [p for p in d.rglob("*") if p.is_file()] if d.is_dir() else []
 
 
@@ -361,7 +421,7 @@ def stage_docs(root: Path, cfg, key):
         return None
     names = {"concept": "synopsis.md", "characters": "characters.md",
              "world": "worldbuilding.md"}
-    return root / LAYOUT_V3["story"] / names[key]
+    return root / resolve_layout(root, cfg)["story"] / names[key]
 
 
 def collect(root: Path):
@@ -483,13 +543,17 @@ def collect(root: Path):
     # ---- 09 出片与台账 ----
     seg_total = sum(x["segments"] for x in per)
     vid_done = sum(1 for x in per if x["segments"] > 0)
+    # 账本视图：有 _ledger.json 时按审核状态细分，而不是只数文件（2026-12-06）
+    ledger_bits = ledger_overview(root, us)
     if form == "short" and not seg_total:
         # 单条形态常直接把逐镜片段放 成片/；出片台与发布台用同一判据，避免两处打架
         seg_total = sum(x["final"] for x in per)
         vid_done = 1 if seg_total else 0
-    stages.append(stage("video", vid_done, total,
-                        f"{seg_total} 段视频 · {vid_done}/{total} 有产出"
-                        if us else "尚无成片目录", names))
+    detail9 = (f"{seg_total} 段视频 · {vid_done}/{total} 有产出"
+               if us else "尚无成片目录")
+    if ledger_bits:
+        detail9 += f" · {ledger_bits}"
+    stages.append(stage("video", vid_done, total, detail9, names))
 
     # ---- 10 后期与发布 ----
     if form == "short":
@@ -557,6 +621,55 @@ def stage(key, done, total, detail, names, status=None):
             status = "pending"
     return {"key": key, "name": names[key],
             "done": done, "total": total, "status": status, "detail": detail}
+
+
+def ledger_overview(root: Path, us):
+    """账本摘要（2026-12-06）：把 _ledger.json 的审核状态压成一行给 09 段用。
+
+    返回 '已通过 3 · 待审 1' 这类片段；无账本或读不出时返回空串，不影响原有扫盘。
+    只读，不改任何文件；与 ledger_check.py 同源口径。
+    """
+    totals = {"approved": 0, "pending": 0, "revise": 0,
+              "abandoned": 0, "adopted": 0, "shots": 0}
+    found = False
+    for u in us:
+        for d in (u.get("sbd"), u.get("dir")):
+            if not d:
+                continue
+            lp = Path(d) / "_ledger.json"
+            if not lp.is_file():
+                continue
+            try:
+                data = json.loads(lp.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                continue
+            if data.get("kind") != "episode_ledger":
+                continue
+            found = True
+            for ep in data.get("episodes") or []:
+                for sh in ep.get("shots") or []:
+                    totals["shots"] += 1
+                    gate = sh.get("gate") if isinstance(sh.get("gate"), dict) else {}
+                    dec = gate.get("decision")
+                    if dec in totals:
+                        totals[dec] += 1
+                    if sh.get("adopted"):
+                        totals["adopted"] += 1
+            break
+    if not found:
+        return ""
+    parts = []
+    if totals["approved"]:
+        parts.append(f"已通过 {totals['approved']}")
+    if totals["pending"]:
+        parts.append(f"待审 {totals['pending']}")
+    if totals["revise"]:
+        parts.append(f"待改 {totals['revise']}")
+    if totals["abandoned"]:
+        parts.append(f"已弃 {totals['abandoned']}")
+    if totals["adopted"]:
+        parts.append(f"已采用 {totals['adopted']}")
+    return " · ".join(parts)
 
 
 def impact_warnings(root: Path, us, paths=None):
@@ -1070,7 +1183,7 @@ def cmd_init(args):
         sp = root / LAYOUT_V3["script"]
         (root / LAYOUT_V3["shots"] / "视频段").mkdir(parents=True, exist_ok=True)
         (root / LAYOUT_V3["shots"] / "成片").mkdir(parents=True, exist_ok=True)
-        (root / "发布").mkdir(exist_ok=True)
+        (root / "10_发布").mkdir(exist_ok=True)
         script = sp / SCRIPT_NAMES["short"]
         if not script.exists():
             script.write_text(
@@ -1104,19 +1217,20 @@ def cmd_init(args):
     print(f"{kind}已就绪：{root}")
     if already:
         print(f"已有 {STUDIO_NAME}，保留原配置{'' if form == 'drama' else '（形态以配置为准）'}，只补齐目录。")
-    print("控制文件：00_project/{brief.md, project-status.md, routing.md} · 00_inbox/")
+    print(f"控制文件：{LAYOUT_V3['project']}/{{brief.md, project-status.md, routing.md}} · {LAYOUT_V3['inbox']}/")
     if form == "short":
-        print(f"阶段目录：01_story/ · {LAYOUT_V3['script']}/ · {LAYOUT_V3['assets']}/ · "
-              f"{LAYOUT_V3['shots']}/ · 发布/")
+        print(f"阶段目录：{LAYOUT_V3['story']}/ · {LAYOUT_V3['script']}/ · {LAYOUT_V3['assets']}/ · "
+              f"{LAYOUT_V3['shots']}/ · 10_发布/")
         print(f"目标时长 {args.target}s；下一步：写 {LAYOUT_V3['script']}/{SCRIPT_NAMES['short']} "
               f"→ python studio.py status .")
     else:
         eps = f"第1..{max(1, args.episodes)}集"
-        print(f"阶段目录：01_story/ · 02_script/ · 03_assets/ · 04_performance/ · "
-              f"05_shots/ · 06_prompts/ · 场景板/")
-        print(f"集级子目录：{eps}/ 摊销在 01/02/04/05/06 内")
-        print("下一步：填 00_project/brief.md → 写 01_story/synopsis.md（或直接从手上已有的那段开始）"
-              " → python studio.py status .")
+        print(f"阶段目录：{LAYOUT_V3['story']}/ · {LAYOUT_V3['script']}/ · {LAYOUT_V3['assets']}/ · "
+              f"{LAYOUT_V3['performance']}/ · {LAYOUT_V3['shots']}/ · {LAYOUT_V3['prompts']}/ · {LAYOUT_V3['plates']}/")
+        print(f"集级子目录：{eps}/ 摊销在 {LAYOUT_V3['story'][:2]}/{LAYOUT_V3['script'][:2]}/"
+              f"{LAYOUT_V3['performance'][:2]}/{LAYOUT_V3['shots'][:2]}/{LAYOUT_V3['prompts'][:2]} 内")
+        print(f"下一步：填 {LAYOUT_V3['project']}/brief.md → 写 {LAYOUT_V3['story']}/synopsis.md"
+              "（或直接从手上已有的那段开始） → python studio.py status .")
 
     # 可选：初始化时顺带建原著结构索引
     novel = getattr(args, "novel", "")
@@ -1193,12 +1307,12 @@ def selftest():
         assert (root / STUDIO_NAME).is_file()
 
         # 七目录骨架与控制文件
-        for d in ("00_project", "00_inbox", "01_story", "02_script", "03_assets",
-                  "04_performance", "05_shots", "06_prompts", "场景板"):
+        for d in ("02_项目文档", "01_原始素材投放区", "03_故事", "04_剧本", "05_资产",
+                  "06_表演", "07_分镜", "08_提示词", "09_场景板"):
             assert (root / d).is_dir(), d
         for f in ("brief.md", "project-status.md", "routing.md"):
-            assert (root / "00_project" / f).is_file(), f
-        assert (root / "00_project" / "history").is_dir()
+            assert (root / "02_项目文档" / f).is_file(), f
+        assert (root / "02_项目文档" / "history").is_dir()
         assert collect(root)["layout"] == "v3"
 
         info = collect(root)
@@ -1212,28 +1326,28 @@ def selftest():
         assert info["stages"][6]["status"] == "skip", info["stages"][6]
 
         # 01 概念 → 02 角色：写了就推进
-        (root / "01_story" / "synopsis.md").write_text(
+        (root / "03_故事" / "synopsis.md").write_text(
             "# 概念\n\n一句话故事：茶棚里的两个人。\n", encoding="utf-8", newline="\n")
         info = collect(root)
         assert info["stages"][0]["status"] == "done"
         assert info["next"]["key"] == "characters", info["next"]
-        (root / "01_story" / "characters.md").write_text(
+        (root / "03_故事" / "characters.md").write_text(
             "# 角色\n\n@阿青：茶棚老板。\n", encoding="utf-8", newline="\n")
         # 模板占位不算完成
-        (root / "01_story" / "worldbuilding.md").write_text(
+        (root / "03_故事" / "worldbuilding.md").write_text(
             "# 世界观\n（待填）\n", encoding="utf-8", newline="\n")
         info = collect(root)
         assert info["stages"][1]["status"] == "done"
         assert info["stages"][2]["status"] == "skip", "占位文件不应算世界观完成"
 
         # 04 分场 → 05 剧本
-        (root / "01_story" / "第1集" / "treatment.md").write_text(
+        (root / "03_故事" / "第1集" / "treatment.md").write_text(
             "# 第1集 分场\n\n场景1：内景·茶棚——日\n阿青擦杯子。\n",
             encoding="utf-8", newline="\n")
         info = collect(root)
         assert info["stages"][3]["done"] == 1, info["stages"][3]
 
-        script = root / "02_script" / "第1集" / "剧本.md"
+        script = root / "04_剧本" / "第1集" / "剧本.md"
         script.write_text("# 第1集\n\n@阿青 推门进茶棚。\n\n@老周 抬头看他。\n",
                           encoding="utf-8", newline="\n")
         info = collect(root)
@@ -1241,27 +1355,27 @@ def selftest():
         assert info["stages"][sb_idx]["done"] == 1
 
         # 06 资产
-        (root / "03_assets" / "阿青.png").write_bytes(b"")
-        (root / "03_assets" / "老周.png").write_bytes(b"")
+        (root / "05_资产" / "阿青.png").write_bytes(b"")
+        (root / "05_资产" / "老周.png").write_bytes(b"")
         info = collect(root)
         assert info["stages"][5]["status"] == "done", info["stages"][5]
 
         # 07 表演（可选段，写了就显示）
-        (root / "04_performance" / "第1集" / "acting-v01.md").write_text(
+        (root / "06_表演" / "第1集" / "acting-v01.md").write_text(
             "# 第1集 表演\n\n@阿青：目标是想让对方先开口。\n",
             encoding="utf-8", newline="\n")
         info = collect(root)
         assert info["stages"][6]["status"] == "active", info["stages"][6]
 
         # 08 分镜 + 提示词
-        sb = root / "05_shots" / "第1集" / "sb.json"
+        sb = root / "07_分镜" / "第1集" / "sb.json"
         sb.write_text(json.dumps({
             "grid_layout": "3x3",
             "shots": [{"shot_number": str(i),
                        "prompt_text": f"中景，@阿青 与 @老周 对视，第{i}个机位，冷调侧光，无时间码，无字幕。"}
                       for i in range(1, 10)]
         }, ensure_ascii=False), encoding="utf-8", newline="\n")
-        (root / "06_prompts" / "第1集" / "cinedance-v01.md").write_text(
+        (root / "08_提示词" / "第1集" / "cinedance-v01.md").write_text(
             "# 第1集 提示词\n\n## 镜 1\n中景，@阿青 站在茶棚门口。\n",
             encoding="utf-8", newline="\n")
         info = collect(root)
@@ -1272,19 +1386,19 @@ def selftest():
         assert res["ok"], json.dumps(res, ensure_ascii=False, indent=2)
 
         # 09 出片 + 改稿回流提示
-        vid_dir = root / "05_shots" / "第1集" / "视频段"
+        vid_dir = root / "07_分镜" / "第1集" / "视频段"
         vid_dir.mkdir(exist_ok=True)
         seg = vid_dir / "段01.mp4"
         seg.write_bytes(b"")
         old = float(int(datetime.now().timestamp())) - 3600
         os.utime(seg, (old, old))
-        (root / "05_shots" / "第1集" / "grid01_定稿.png").write_bytes(b"")
+        (root / "07_分镜" / "第1集" / "grid01_定稿.png").write_bytes(b"")
         info = collect(root)
         assert info["stages"][8]["done"] == 1, info["stages"][8]
         assert any("分镜最新改动" in w for w in info["warnings"]), info["warnings"]
 
         # 10 后期
-        (root / "05_shots" / "第1集" / "成片" / "第1集_成片.mp4").write_bytes(b"")
+        (root / "07_分镜" / "第1集" / "成片" / "第1集_成片.mp4").write_bytes(b"")
         info = collect(root)
         assert info["stages"][9]["done"] == 1, info["stages"][9]
 
@@ -1308,10 +1422,10 @@ def selftest():
                                           aspect="9:16", model="seedance-2.5",
                                           form="drama", target=60)) == 0
         # 概念/角色/分场都没写，直接写了剧本与资产（单阶段模式）
-        (root / "02_script" / "第1集" / "剧本.md").write_text(
+        (root / "04_剧本" / "第1集" / "剧本.md").write_text(
             "# 第1集\n\n## 钩子\n她推开门。\n\n@阿青 站在门口。\n\n## 收尾\n脚步近了。\n",
             encoding="utf-8")
-        (root / "03_assets" / "阿青.png").write_bytes(b"")
+        (root / "05_资产" / "阿青.png").write_bytes(b"")
         info = collect(root)
         by_key = {s["key"]: s for s in info["stages"]}
         assert by_key["concept"]["status"] == "pending", by_key["concept"]
@@ -1325,7 +1439,7 @@ def selftest():
         assert cmd_init(argparse.Namespace(root=str(root), title="时间戳", episodes=1,
                                           aspect="9:16", model="seedance-2.5",
                                           form="drama", target=60)) == 0
-        odd = root / "05_shots" / "第1集" / "成片" / "第1集.mp4"
+        odd = root / "07_分镜" / "第1集" / "成片" / "第1集.mp4"
         odd.write_bytes(b"")
         os.utime(odd, (1000, 1000))
         assert "1970" not in " ".join(collect(root)["warnings"])
@@ -1371,8 +1485,8 @@ def selftest():
                                   aspect="9:16", model="seedance-2.5", form="short",
                                   target=45)
         assert cmd_init(args) == 0
-        assert (root / "02_script" / "脚本.md").is_file()
-        assert (root / "发布").is_dir()
+        assert (root / "04_剧本" / "脚本.md").is_file()
+        assert (root / "10_发布").is_dir()
 
         info = collect(root)
         assert info["form"] == "short"
@@ -1380,7 +1494,7 @@ def selftest():
         assert info["stages"][9]["name"] == "发布台", info["stages"][9]
         assert info["stages"][4]["status"] == "pending"
 
-        (root / "02_script" / "脚本.md").write_text("""# 短片
+        (root / "04_剧本" / "脚本.md").write_text("""# 短片
 
 ## 钩子
 她把最后一枚硬币投进了自动售货机。
@@ -1404,7 +1518,7 @@ def selftest():
 ## 评论区引导
 你最后一次投币是什么时候
 """, encoding="utf-8", newline="\n")
-        (root / "03_assets" / "硬币.png").write_bytes(b"")
+        (root / "05_资产" / "硬币.png").write_bytes(b"")
         info = collect(root)
         by_key = {s["key"]: s for s in info["stages"]}
         assert by_key["script"]["done"] == 1, by_key["script"]
@@ -1412,13 +1526,13 @@ def selftest():
         assert by_key["storyboard"]["done"] == 1, by_key["storyboard"]
 
         # 发布台：只有成片没有发布包 -> 不算完成
-        shots = root / "05_shots"
+        shots = root / "07_分镜"
         (shots / "成片" / "成片.mp4").write_bytes(b"")
         info = collect(root)
         by_key = {s["key"]: s for s in info["stages"]}
         assert by_key["post"]["done"] == 0, by_key["post"]
         assert "发布" in by_key["post"]["detail"]
-        (root / "发布" / "文案.md").write_text("发布", encoding="utf-8")
+        (root / "10_发布" / "文案.md").write_text("发布", encoding="utf-8")
         info = collect(root)
         by_key = {s["key"]: s for s in info["stages"]}
         assert by_key["post"]["done"] == 1, by_key["post"]
@@ -1430,8 +1544,8 @@ def selftest():
         assert res["ok"], json.dumps(res, ensure_ascii=False, indent=2)
 
         # 超预算口播 -> 门禁失败
-        (root / "02_script" / "脚本.md").write_text(
-            (root / "02_script" / "脚本.md").read_text(encoding="utf-8").replace("字" * 190, "字" * 400),
+        (root / "04_剧本" / "脚本.md").write_text(
+            (root / "04_剧本" / "脚本.md").read_text(encoding="utf-8").replace("字" * 190, "字" * 400),
             encoding="utf-8", newline="\n")
         res = run_check(root)
         assert not res["ok"], "超预算口播应让门禁失败"
@@ -1483,11 +1597,11 @@ def selftest():
         assert cmd_init(argparse.Namespace(root=str(root), title="影响面", episodes=1,
                                           aspect="9:16", model="seedance-2.5",
                                           form="drama", target=60)) == 0
-        (root / "03_assets" / "阿青.png").write_bytes(b"")
-        (root / "02_script" / "第1集" / "剧本.md").write_text(
+        (root / "05_资产" / "阿青.png").write_bytes(b"")
+        (root / "04_剧本" / "第1集" / "剧本.md").write_text(
             "# 第1集\n\n## 钩子\n她推开门，屋里空无一人。\n\n@阿青\n\n## 收尾\n"
             "门外传来脚步。\n", encoding="utf-8")
-        ep = root / "05_shots" / "第1集"
+        ep = root / "07_分镜" / "第1集"
         (ep / "视频段").mkdir(parents=True, exist_ok=True)
         (ep / "sb.json").write_text(json.dumps({"shots": [
             {"shot_number": "组01",
@@ -1545,7 +1659,7 @@ def selftest():
         assert data["chapter_count"] == 5, data["chapter_count"]
 
         # status：有产物但无审查记录 → 软提示；未分析章节 → 提示
-        (root / "03_assets" / "阿青.png").write_bytes(b"")
+        (root / "05_资产" / "阿青.png").write_bytes(b"")
         data["unread"] = [4, 5]
         data["read_range"] = "第1-3章"
         idx.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")

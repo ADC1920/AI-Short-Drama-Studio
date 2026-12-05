@@ -186,7 +186,7 @@ def find_scripts(root):
     """
     root = Path(root)
     out = []
-    bases = [root / "02_script", root]
+    bases = [root / "04_剧本", root / "剧本", root / "02_script", root]
     for base in bases:
         for d in sorted(base.glob("第*集")) if base.is_dir() else []:
             for name in ("剧本.md", "脚本.md"):

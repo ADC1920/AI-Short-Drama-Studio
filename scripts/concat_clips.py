@@ -123,12 +123,15 @@ def concat(files, out: Path, keep_audio: bool):
 
 
 def default_out(d: Path):
-    """工位结构推断：…/集目录/{分镜/视频段|视频段} → …/集目录/成片/集名_成片.mp4。
+    """工位结构推断：…/集目录/{分镜/视频段|视频段} → …/集目录/成片/集名_成片_vNNN.mp4。
 
     两代布局的集目录不同名（v2 是 第X集/分镜/视频段，v3 是 05_shots/第X集/视频段），
     故按集目录名是否形如 第N集 判断，不写死父目录名。
     也认 trim_clips.py 的输出目录（视频段/裁切_5s），因为常见顺序是先裁整拍再
     对裁切目录拼接——不回溯的话成片会落在裁切子目录里，偏离工位结构。
+
+    成片不覆盖（2026-12-06）：已存在 _v001/_v002 时自动取下一号，与「段版本
+    不覆盖」一致——重拼一次旧成片必须留得住。
     """
     vs = d.parent if d.name == "裁切_5s" else d
     if vs.name == "视频段":
@@ -136,8 +139,57 @@ def default_out(d: Path):
         if ep.name == "分镜":
             ep = ep.parent
         if re.match(r"^第\d+集$", ep.name):
-            return ep / "成片" / f"{ep.name}_成片.mp4"
+            final_dir = ep / "成片"
+            return final_dir / f"{ep.name}_成片_{next_ver(final_dir, ep.name)}.mp4"
     return d / "成片.mp4"
+
+
+def next_ver(final_dir: Path, stem: str):
+    """成片目录里 集名_成片_vNNN.mp4 的最大号 +1；无历史则 v001。"""
+    pat = re.compile(rf"^{re.escape(stem)}_成片_v(\d{{3}})\.mp4$")
+    mx = 0
+    if final_dir.is_dir():
+        for p in final_dir.iterdir():
+            m = pat.match(p.name)
+            if m:
+                mx = max(mx, int(m.group(1)))
+    return f"v{mx + 1:03d}"
+
+
+def ledger_gate(d: Path):
+    """读同集账本，返回 (可拼接文件名集合 or None, 错误说明 or None)。
+
+    adopted 层（2026-12-06）：`current` 是「最新生成」，`adopted` 是「审核通过
+    并选定采用」。拼接只认 adopted——否则打回的段也会被拼进去。
+    无账本时返回 (None, None)，走原有按目录扫文件的旧路径（向后兼容）。
+    """
+    vs = d.parent if d.name == "裁切_5s" else d
+    ep = vs.parent
+    cands = [ep / "_ledger.json", ep.parent / "_ledger.json", d / "_ledger.json"]
+    ledger = next((p for p in cands if p.is_file()), None)
+    if ledger is None:
+        return None, None
+    try:
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+        return None, f"账本无法解析：{e}"
+    if data.get("kind") != "episode_ledger":
+        return None, None
+
+    adopted, blocked = set(), []
+    for ep_obj in data.get("episodes") or []:
+        for sh in ep_obj.get("shots") or []:
+            n = sh.get("shot_number")
+            ad = sh.get("adopted")
+            gate = sh.get("gate") if isinstance(sh.get("gate"), dict) else {}
+            dec = gate.get("decision")
+            if ad and isinstance(ad, dict) and ad.get("path"):
+                adopted.add(Path(ad["path"]).name)
+            elif dec == "approved":
+                blocked.append(f"段{n} 标 approved 但无 adopted")
+            else:
+                blocked.append(f"段{n} gate={dec or '未填'}")
+    return adopted, ("；".join(blocked) if blocked else None)
 
 
 def run(args):
@@ -160,6 +212,29 @@ def run(args):
 
     base = infos[0]
     out = Path(args.out) if args.out else default_out(d)
+
+    # adopted 门禁（2026-12-06）：有账本时只拼已采用的段；不满足则拒绝
+    adopted_names, gate_err = ledger_gate(d)
+    if adopted_names is not None:
+        picked = [f for f in files if f.name in adopted_names]
+        missing = [f.name for f in files if f.name not in adopted_names]
+        print(f"账本门禁：已采用 {len(picked)} 段"
+              + (f"，跳过 {len(missing)} 段（{('、'.join(missing[:5]))}"
+                 + ("…" if len(missing) > 5 else "") + "）" if missing else ""))
+        if gate_err:
+            print(f"!! 未采用原因：{gate_err}")
+        if not picked:
+            print("\n拒绝拼接：账本里没有任何已采用（adopted）的段。")
+            print("  先审核并登记 adopted，或用 --ignore-ledger 强制按目录拼接。")
+            if not getattr(args, "ignore_ledger", False):
+                return 3
+        files = picked
+        infos = [probe(f) for f in files]
+        if any(i is None for i in infos):
+            print("!! 采用的段里有无法读取的视频，先确认文件完好")
+            return 2
+        base = infos[0]
+
     print(f"目录: {d}（{len(files)} 段）")
     print(f"基准: {files[0].name}  {base['codec']} {base['w']}x{base['h']}@"
           f"{base['fps']:g} pix={base['pix']} 音轨={base['acodec'] or '无'}")
@@ -297,8 +372,27 @@ def selftest():
         # ③ 输出路径推断：裁切子目录要回溯到工位结构（先裁整拍再拼的常见顺序）
         ep = tmp / "第1集"
         cut = ep / "分镜" / "视频段" / "裁切_5s"
-        assert default_out(cut) == ep / "成片" / "第1集_成片.mp4", f"裁切目录推断错 {default_out(cut)}"
-        assert default_out(ep / "分镜" / "视频段") == ep / "成片" / "第1集_成片.mp4", "视频段推断错"
+        assert default_out(cut) == ep / "成片" / "第1集_成片_v001.mp4", f"裁切目录推断错 {default_out(cut)}"
+        assert default_out(ep / "分镜" / "视频段") == ep / "成片" / "第1集_成片_v001.mp4", "视频段推断错"
+        # 成片不覆盖：已有 v001 时应取 v002
+        final_dir = ep / "成片"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        (final_dir / "第1集_成片_v001.mp4").write_bytes(b"x")
+        assert default_out(ep / "分镜" / "视频段").name == "第1集_成片_v002.mp4", \
+            f"成片版本未递增：{default_out(ep / '分镜' / '视频段').name}"
+        # adopted 门禁：无 adopted 时 ledger_gate 报出未采用
+        led = ep / "_ledger.json"
+        led.write_text(json.dumps({
+            "schema": 1, "kind": "episode_ledger",
+            "episodes": [{"episode": 1, "shots": [
+                {"shot_number": "1", "adopted": None,
+                 "gate": {"decision": "pending"}},
+                {"shot_number": "2", "adopted": {"path": "视频段/段02_v001.mp4"},
+                 "gate": {"decision": "approved"}},
+            ]}]}, ensure_ascii=False), encoding="utf-8")
+        names, err = ledger_gate(ep / "分镜" / "视频段")
+        assert names == {"段02_v001.mp4"}, f"adopted 集合错：{names}"
+        assert err and "段1" in err, f"应报段1未采用：{err}"
         assert default_out(tmp / "随手目录") == tmp / "随手目录" / "成片.mp4", "非工位目录应落本地"
 
         print("selftest PASS（自然排序 + 切点导出 + 异参数拒绝与重编码统一 + 输出路径推断）")
@@ -316,6 +410,8 @@ def main():
     ap.add_argument("--reencode-mismatch", action="store_true",
                     help="允许把异参数段重编码到基准参数（有损、较慢）")
     ap.add_argument("--apply", action="store_true", help="执行拼接（默认只干跑）")
+    ap.add_argument("--ignore-ledger", action="store_true",
+                    help="忽略账本 adopted 门禁，按目录全部拼接（调试用，正式交付别开）")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:

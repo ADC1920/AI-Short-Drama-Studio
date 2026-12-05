@@ -28,10 +28,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-# 七目录 + 场景板：集级子目录只在这几个阶段目录下建
-TOP_DIRS = ("00_project", "00_inbox", "01_story", "02_script", "03_assets",
-            "04_performance", "05_shots", "06_prompts", "场景板")
-PER_EPISODE_DIRS = ("01_story", "02_script", "04_performance", "05_shots", "06_prompts")
+# 七目录 + 场景板：集级子目录只在这几个阶段目录下建。
+# 2026-12-05 起用中文目录名；旧英文名由 studio.py 的 resolve_layout 兼容读取。
+TOP_DIRS = ("02_项目文档", "01_原始素材投放区", "03_故事", "04_剧本", "05_资产",
+            "06_表演", "07_分镜", "08_提示词", "09_场景板")
+PER_EPISODE_DIRS = ("03_故事", "04_剧本", "06_表演", "07_分镜", "08_提示词")
+# 旧英文目录名，仅供 selftest 的兼容断言与老项目识别使用
+TOP_DIRS_EN = ("00_project", "00_inbox", "01_story", "02_script", "03_assets",
+               "04_performance", "05_shots", "06_prompts", "场景板")
 
 EPISODE_TEMPLATE = """# 第{ep}集 剧本
 
@@ -69,14 +73,20 @@ def init_project(root, episodes):
     ensure(root)
     for name in TOP_DIRS:
         ensure(root / name)
-    ensure(root / "00_project" / "history")
+    ensure(root / "02_项目文档" / "history")
     for ep in range(1, episodes + 1):
         for name in PER_EPISODE_DIRS:
             ensure(root / name / f"第{ep}集")
-        shots = root / "05_shots" / f"第{ep}集"
+        shots = root / "07_分镜" / f"第{ep}集"
         ensure(shots / "视频段")
         ensure(shots / "成片")
-        ensure_file(root / "02_script" / f"第{ep}集" / "剧本.md",
+        # 音频四轨（2026-12-06）：与视频段同序号前缀，便于逐段配对
+        ensure(shots / "音频")
+        ensure(shots / "音频" / "BGM")
+        # 废弃区与审核区：结构化产物必须有落点，否则规范无处执行
+        ensure(shots / "废弃")
+        ensure(shots / "审核")
+        ensure_file(root / "04_剧本" / f"第{ep}集" / "剧本.md",
                     EPISODE_TEMPLATE.format(ep=ep))
         ensure_file(shots / "尾帧.md", TAIL_TEMPLATE.format(ep=ep))
 
@@ -95,25 +105,25 @@ def selftest():
         # 七目录结构断言
         for name in TOP_DIRS:
             assert (root / name).is_dir(), name
-        assert (root / "00_project" / "history").is_dir()
+        assert (root / "02_项目文档" / "history").is_dir()
         for ep in range(1, 4):
-            assert (root / "02_script" / f"第{ep}集" / "剧本.md").is_file()
-            for name in ("01_story", "04_performance", "06_prompts"):
+            assert (root / "04_剧本" / f"第{ep}集" / "剧本.md").is_file()
+            for name in ("03_故事", "06_表演", "08_提示词"):
                 assert (root / name / f"第{ep}集").is_dir(), f"{name}/{ep}"
-            shots = root / "05_shots" / f"第{ep}集"
+            shots = root / "07_分镜" / f"第{ep}集"
             assert shots.is_dir() and (shots / "视频段").is_dir()
             assert (shots / "成片").is_dir()
             assert (shots / "尾帧.md").is_file()
-        assert not (root / "05_shots" / "第4集").exists(), "episodes=3 不应创建第4集"
+        assert not (root / "07_分镜" / "第4集").exists(), "episodes=3 不应创建第4集"
         # 幂等：改内容后重跑，内容不被覆盖
         marker = "已有内容不覆盖"
-        script = root / "02_script" / "第1集" / "剧本.md"
+        script = root / "04_剧本" / "第1集" / "剧本.md"
         script.write_text(marker, encoding="utf-8")
         init_project(root, 3)
         assert script.read_text(encoding="utf-8") == marker, "重跑覆盖了已有内容"
         # 扩容：episodes=5 时补建 4/5 集
         init_project(root, 5)
-        assert (root / "02_script" / "第5集" / "剧本.md").is_file(), "扩容未补建"
+        assert (root / "04_剧本" / "第5集" / "剧本.md").is_file(), "扩容未补建"
     print("selftest PASS（七目录结构 / 幂等不覆盖 / 扩容补建）")
     return 0
 
